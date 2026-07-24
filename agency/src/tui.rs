@@ -3,20 +3,36 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
-use ratatui::layout::{Constraint, Layout, Rect};
+use directories::BaseDirs;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
+use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 
 use crate::agency::{Agency, InstructionRow, TableRow};
 
-const LOCAL_TAB: usize = 0;
-const UPSTREAM_TAB: usize = 1;
+const RULES_TAB: usize = 0;
+const SKILLS_TAB: usize = 1;
+const LOCAL_SKILLS_TAB: usize = 0;
+const UPSTREAM_SKILLS_TAB: usize = 1;
 const SKILL_FILE: &str = "SKILL.md";
+const UI_STATE_DIRECTORY: &str = "agency";
+const UI_STATE_FILE: &str = "ui-state.json";
+const RULES_TAB_ID: &str = "rules";
+const SKILLS_TAB_ID: &str = "skills";
+const LOCAL_SKILLS_TAB_ID: &str = "local";
+const UPSTREAM_SKILLS_TAB_ID: &str = "upstream";
+const APP_LABEL: &str = concat!("Agency (", env!("CARGO_PKG_VERSION"), ")");
+const RULES_TAB_LABEL: &str = " Rules ";
+const SKILLS_TAB_LABEL: &str = " Skills ";
+const HEADER_MINIMUM_GAP: u16 = 2;
+const TAB_BAR_BACKGROUND: Color = Color::Rgb(40, 42, 50);
+const ACTIVE_TAB_BACKGROUND: Color = Color::Rgb(57, 60, 70);
+const ACTIVE_TAB_FOREGROUND: Color = Color::Rgb(245, 245, 247);
+const INACTIVE_TAB_FOREGROUND: Color = Color::Rgb(174, 176, 184);
 
 pub fn run(agency: Agency) -> Result<()> {
     let mut app = App::new(agency);
@@ -25,22 +41,54 @@ pub fn run(agency: Agency) -> Result<()> {
 
 struct App {
     agency: Agency,
-    active_tab: usize,
+    state_path: Option<PathBuf>,
+    active_primary_tab: usize,
+    active_skills_tab: usize,
     selected_row: usize,
     selected_col: usize,
     upstream_selected_row: usize,
     logs: Vec<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct UiState {
+    primary_tab: String,
+    skills_tab: String,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            primary_tab: RULES_TAB_ID.to_owned(),
+            skills_tab: LOCAL_SKILLS_TAB_ID.to_owned(),
+        }
+    }
+}
+
 impl App {
     fn new(agency: Agency) -> Self {
+        Self::with_state_path(agency, default_ui_state_path())
+    }
+
+    fn with_state_path(agency: Agency, state_path: Option<PathBuf>) -> Self {
+        let state = state_path.as_deref().map(load_ui_state).unwrap_or_default();
         Self {
             agency,
-            active_tab: LOCAL_TAB,
+            state_path,
+            active_primary_tab: match state.primary_tab.as_str() {
+                SKILLS_TAB_ID => SKILLS_TAB,
+                _ => RULES_TAB,
+            },
+            active_skills_tab: match state.skills_tab.as_str() {
+                UPSTREAM_SKILLS_TAB_ID => UPSTREAM_SKILLS_TAB,
+                _ => LOCAL_SKILLS_TAB,
+            },
             selected_row: 0,
             selected_col: 0,
             upstream_selected_row: 0,
-            logs: vec!["Tab switch  Enter menu/view  v view  r refresh  u diff  q quit".to_owned()],
+            logs: vec![
+                "Tab Rules/Skills  Shift-Tab Local/Upstream  Enter menu/view  q quit".to_owned(),
+            ],
         }
     }
 
@@ -54,14 +102,8 @@ impl App {
                         return Ok(());
                     }
                 }
-                KeyCode::Tab => {
-                    self.active_tab = usize::from(self.active_tab == LOCAL_TAB);
-                    self.log(if self.active_tab == LOCAL_TAB {
-                        "tab -> local"
-                    } else {
-                        "tab -> upstream"
-                    });
-                }
+                KeyCode::Tab => self.switch_primary_tab(),
+                KeyCode::BackTab => self.switch_skills_tab(),
                 KeyCode::Down | KeyCode::Char('j') => self.move_down(),
                 KeyCode::Up | KeyCode::Char('k') => self.move_up(),
                 KeyCode::Right | KeyCode::Char('l') => self.move_right(),
@@ -76,16 +118,14 @@ impl App {
     }
 
     fn total_local_rows(&self) -> usize {
-        let skill_count = self
-            .agency
+        self.agency
             .local_rows()
             .map(|(_, rows)| rows.len())
-            .unwrap_or_default();
-        self.agency.instructions().len() + skill_count
+            .unwrap_or_default()
     }
 
     fn in_instructions(&self) -> bool {
-        self.active_tab == LOCAL_TAB && self.selected_row < self.agency.instructions().len()
+        self.active_primary_tab == RULES_TAB
     }
 
     fn selected_instruction(&self) -> Option<InstructionRow> {
@@ -95,29 +135,36 @@ impl App {
     }
 
     fn selected_skill(&self) -> Result<Option<TableRow>> {
-        let rows = if self.active_tab == UPSTREAM_TAB {
+        if self.active_primary_tab != SKILLS_TAB {
+            return Ok(None);
+        }
+        let rows = if self.active_skills_tab == UPSTREAM_SKILLS_TAB {
             self.agency.upstream_rows()?.1
         } else {
             self.agency.local_rows()?.1
         };
-        let index = if self.active_tab == UPSTREAM_TAB {
+        let index = if self.active_skills_tab == UPSTREAM_SKILLS_TAB {
             self.upstream_selected_row
         } else {
             self.selected_row
-                .saturating_sub(self.agency.instructions().len())
         };
         Ok(rows.get(index).cloned())
     }
 
     fn selected_target_name(&self) -> Result<Option<String>> {
-        if self.active_tab == UPSTREAM_TAB || self.in_instructions() || self.selected_col < 2 {
+        if self.in_instructions()
+            || self.active_skills_tab == UPSTREAM_SKILLS_TAB
+            || self.selected_col < 2
+        {
             return Ok(None);
         }
         Ok(self.agency.local_rows()?.0.get(self.selected_col).cloned())
     }
 
     fn move_down(&mut self) {
-        if self.active_tab == UPSTREAM_TAB {
+        if self.in_instructions() {
+            self.selected_row = next_index(self.selected_row, self.agency.instructions().len());
+        } else if self.active_skills_tab == UPSTREAM_SKILLS_TAB {
             let count = self
                 .agency
                 .upstream_rows()
@@ -130,7 +177,7 @@ impl App {
     }
 
     fn move_up(&mut self) {
-        if self.active_tab == UPSTREAM_TAB {
+        if !self.in_instructions() && self.active_skills_tab == UPSTREAM_SKILLS_TAB {
             self.upstream_selected_row = self.upstream_selected_row.saturating_sub(1);
         } else {
             self.selected_row = self.selected_row.saturating_sub(1);
@@ -138,7 +185,7 @@ impl App {
     }
 
     fn move_right(&mut self) {
-        if self.active_tab != LOCAL_TAB || self.in_instructions() {
+        if self.in_instructions() || self.active_skills_tab != LOCAL_SKILLS_TAB {
             return;
         }
         let columns = self
@@ -150,8 +197,64 @@ impl App {
     }
 
     fn move_left(&mut self) {
-        if self.active_tab == LOCAL_TAB && !self.in_instructions() {
+        if !self.in_instructions() && self.active_skills_tab == LOCAL_SKILLS_TAB {
             self.selected_col = self.selected_col.saturating_sub(1);
+        }
+    }
+
+    fn switch_primary_tab(&mut self) {
+        self.active_primary_tab = if self.active_primary_tab == RULES_TAB {
+            SKILLS_TAB
+        } else {
+            RULES_TAB
+        };
+        self.clamp_selection();
+        self.persist_tab_state();
+        self.log(if self.active_primary_tab == RULES_TAB {
+            "tab -> rules"
+        } else {
+            "tab -> skills"
+        });
+    }
+
+    fn switch_skills_tab(&mut self) {
+        if self.active_primary_tab != SKILLS_TAB {
+            return;
+        }
+        self.active_skills_tab = if self.active_skills_tab == LOCAL_SKILLS_TAB {
+            UPSTREAM_SKILLS_TAB
+        } else {
+            LOCAL_SKILLS_TAB
+        };
+        self.clamp_selection();
+        self.persist_tab_state();
+        self.log(if self.active_skills_tab == LOCAL_SKILLS_TAB {
+            "skills tab -> local"
+        } else {
+            "skills tab -> upstream"
+        });
+    }
+
+    fn persist_tab_state(&mut self) {
+        let Some(state_path) = self.state_path.as_deref() else {
+            return;
+        };
+        let state = UiState {
+            primary_tab: if self.active_primary_tab == RULES_TAB {
+                RULES_TAB_ID
+            } else {
+                SKILLS_TAB_ID
+            }
+            .to_owned(),
+            skills_tab: if self.active_skills_tab == LOCAL_SKILLS_TAB {
+                LOCAL_SKILLS_TAB_ID
+            } else {
+                UPSTREAM_SKILLS_TAB_ID
+            }
+            .to_owned(),
+        };
+        if let Err(error) = save_ui_state(state_path, &state) {
+            self.log(format!("save tab state failed: {error:#}"));
         }
     }
 
@@ -166,7 +269,12 @@ impl App {
     }
 
     fn clamp_selection(&mut self) {
-        self.selected_row = clamp_index(self.selected_row, self.total_local_rows());
+        let selected_row_count = if self.in_instructions() {
+            self.agency.instructions().len()
+        } else {
+            self.total_local_rows()
+        };
+        self.selected_row = clamp_index(self.selected_row, selected_row_count);
         let upstream_count = self
             .agency
             .upstream_rows()
@@ -182,11 +290,11 @@ impl App {
     }
 
     fn handle_enter(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        if self.active_tab == UPSTREAM_TAB {
-            return self.handle_upstream_enter(terminal);
-        }
         if self.in_instructions() {
             return self.handle_instruction_enter(terminal);
+        }
+        if self.active_skills_tab == UPSTREAM_SKILLS_TAB {
+            return self.handle_upstream_enter(terminal);
         }
         let Some(row) = self.selected_skill()? else {
             return Ok(());
@@ -310,28 +418,28 @@ impl App {
             return Ok(());
         };
         let choices = ["diff", "view runtime", "view source", "overwrite", "cancel"];
-        match prompt_choice(terminal, &format!("{} AGENTS", row.name), &choices)? {
+        match prompt_choice(terminal, &format!("{} Rules", row.name), &choices)? {
             Some(0) => show_file_diff(
                 terminal,
                 self.agency.instructions_source(),
                 &row.path,
-                &format!("{} AGENTS diff", row.name),
+                &format!("{} Rules diff", row.name),
             )
             .unwrap_or_else(|error| self.log(format!("diff failed: {error:#}"))),
             Some(1) => self.show_file(terminal, &row.path, &format!("{} runtime", row.name))?,
             Some(2) => {
                 let source = self.agency.instructions_source().to_path_buf();
-                self.show_file(terminal, &source, "AGENTS source")?
+                self.show_file(terminal, &source, "Rules source")?
             }
             Some(3)
                 if confirm(
                     terminal,
-                    &format!("overwrite AGENTS at {}?", row.path.display()),
+                    &format!("overwrite Rules at {}?", row.path.display()),
                 )? =>
             {
                 match self.agency.sync_instruction(&row.name) {
-                    Ok(_) => self.log(format!("synced AGENTS -> {}", row.name)),
-                    Err(error) => self.log(format!("agents sync failed {}: {error:#}", row.name)),
+                    Ok(_) => self.log(format!("synced Rules -> {}", row.name)),
+                    Err(error) => self.log(format!("Rules sync failed {}: {error:#}", row.name)),
                 }
             }
             _ => {}
@@ -479,23 +587,43 @@ impl App {
     }
 }
 
+fn default_ui_state_path() -> Option<PathBuf> {
+    BaseDirs::new().map(|dirs| {
+        dirs.config_dir()
+            .join(UI_STATE_DIRECTORY)
+            .join(UI_STATE_FILE)
+    })
+}
+
+fn load_ui_state(path: &Path) -> UiState {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
+        .unwrap_or_default()
+}
+
+fn save_ui_state(path: &Path, state: &UiState) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create UI state directory {}", parent.display()))?;
+    }
+    let content = serde_json::to_string_pretty(state).context("serialize UI state")?;
+    fs::write(path, content).with_context(|| format!("write UI state {}", path.display()))
+}
+
 fn render(frame: &mut Frame, app: &App) {
     let [header, content, footer] = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(1),
         Constraint::Min(5),
         Constraint::Length(4),
     ])
     .areas(frame.area());
-    let tabs = Tabs::new(["LOCAL", "UPSTREAM"])
-        .select(app.active_tab)
-        .block(Block::default().title("Agency").borders(Borders::ALL))
-        .highlight_style(cyan_bold());
-    frame.render_widget(tabs, header);
+    render_header(frame, header, app);
 
-    if app.active_tab == LOCAL_TAB {
-        render_local(frame, content, app);
+    if app.active_primary_tab == RULES_TAB {
+        render_rules(frame, content, app);
     } else {
-        render_upstream(frame, content, app);
+        render_skills_page(frame, content, app);
     }
 
     let logs = app
@@ -513,16 +641,58 @@ fn render(frame: &mut Frame, app: &App) {
     );
 }
 
-fn render_local(frame: &mut Frame, area: Rect, app: &App) {
-    let instruction_height =
-        (app.agency.instructions().len() as u16 + 3).min(area.height.saturating_sub(3));
-    let [instructions_area, skills_area] =
-        Layout::vertical([Constraint::Length(instruction_height), Constraint::Min(3)]).areas(area);
-    render_instructions(frame, instructions_area, app);
-    render_skills(frame, skills_area, app);
+fn render_header(frame: &mut Frame, area: Rect, app: &App) {
+    let bar_style = Style::default()
+        .fg(INACTIVE_TAB_FOREGROUND)
+        .bg(TAB_BAR_BACKGROUND);
+    frame.render_widget(Block::default().style(bar_style), area);
+
+    let tabs_area = Rect::new(area.x, area.y, area.width, 1);
+    let active = primary_active_tab_style();
+    let tabs = if app.active_primary_tab == RULES_TAB {
+        Line::from(vec![
+            Span::styled(RULES_TAB_LABEL, active),
+            Span::styled(SKILLS_TAB_LABEL, bar_style),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(RULES_TAB_LABEL, bar_style),
+            Span::styled(SKILLS_TAB_LABEL, active),
+        ])
+    };
+    frame.render_widget(Paragraph::new(tabs), tabs_area);
+
+    let required_width = primary_tabs_width() + HEADER_MINIMUM_GAP + text_width(APP_LABEL);
+    if area.width < required_width {
+        return;
+    }
+    let label_width = text_width(APP_LABEL);
+    let label_area = Rect::new(area.x + area.width - label_width, area.y, label_width, 1);
+    frame.render_widget(
+        Paragraph::new(APP_LABEL)
+            .style(bar_style)
+            .alignment(Alignment::Right),
+        label_area,
+    );
 }
 
-fn render_instructions(frame: &mut Frame, area: Rect, app: &App) {
+fn primary_tabs_width() -> u16 {
+    text_width(RULES_TAB_LABEL) + text_width(SKILLS_TAB_LABEL)
+}
+
+fn text_width(text: &str) -> u16 {
+    text.chars().count() as u16
+}
+
+fn render_skills_page(frame: &mut Frame, area: Rect, app: &App) {
+    if app.active_skills_tab == LOCAL_SKILLS_TAB {
+        render_skills(frame, area, app);
+    } else {
+        render_upstream(frame, area, app);
+    }
+}
+
+fn render_rules(frame: &mut Frame, area: Rect, app: &App) {
     let rows = app.agency.instructions().iter().map(|row| {
         Row::new([
             Cell::from(row.name.clone()),
@@ -539,14 +709,10 @@ fn render_instructions(frame: &mut Frame, area: Rect, app: &App) {
         ],
     )
     .header(header_row(["Target", "Status", "Path"].map(str::to_owned)))
-    .block(Block::default().title("AGENTS").borders(Borders::ALL))
+    .block(Block::default().title("RULES").borders(Borders::ALL))
     .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
     .highlight_symbol("> ");
-    let mut state = TableState::new().with_selected(if app.in_instructions() {
-        Some(app.selected_row)
-    } else {
-        None
-    });
+    let mut state = TableState::new().with_selected(Some(app.selected_row));
     frame.render_stateful_widget(table, area, &mut state);
 }
 
@@ -562,22 +728,16 @@ fn render_skills(frame: &mut Frame, area: Rect, app: &App) {
         .header(header_row(headers))
         .block(
             Block::default()
-                .title(format!(
-                    "SKILLS — {} source skills",
-                    app.agency.source().skills.len()
+                .title(skills_title(
+                    app,
+                    format!("{} source skills", app.agency.source().skills.len()),
                 ))
                 .borders(Borders::ALL),
         )
         .row_highlight_style(Style::default().add_modifier(Modifier::BOLD))
         .cell_highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("> ");
-    let selected = (!app.in_instructions()).then(|| {
-        (
-            app.selected_row
-                .saturating_sub(app.agency.instructions().len()),
-            app.selected_col,
-        )
-    });
+    let selected = Some((app.selected_row, app.selected_col));
     let mut state = TableState::new().with_selected_cell(selected);
     frame.render_stateful_widget(table, area, &mut state);
 }
@@ -598,9 +758,9 @@ fn render_upstream(frame: &mut Frame, area: Rect, app: &App) {
     .header(header_row(headers))
     .block(
         Block::default()
-            .title(format!(
-                "UPSTREAM — {} sources",
-                app.agency.upstream_sources().len()
+            .title(skills_title(
+                app,
+                format!("{} sources", app.agency.upstream_sources().len()),
             ))
             .borders(Borders::ALL),
     )
@@ -608,6 +768,28 @@ fn render_upstream(frame: &mut Frame, area: Rect, app: &App) {
     .highlight_symbol("> ");
     let mut state = TableState::new().with_selected(Some(app.upstream_selected_row));
     frame.render_stateful_widget(table, area, &mut state);
+}
+
+fn skills_title(app: &App, detail: String) -> Line<'static> {
+    let inactive = Style::default().fg(Color::DarkGray);
+    let local_style = if app.active_skills_tab == LOCAL_SKILLS_TAB {
+        secondary_active_tab_style()
+    } else {
+        inactive
+    };
+    let upstream_style = if app.active_skills_tab == UPSTREAM_SKILLS_TAB {
+        secondary_active_tab_style()
+    } else {
+        inactive
+    };
+    Line::from(vec![
+        Span::styled(" Skills ", cyan_bold()),
+        Span::raw("  "),
+        Span::styled(" Local ", local_style),
+        Span::raw("  "),
+        Span::styled(" Upstream ", upstream_style),
+        Span::styled(format!("  {detail} "), inactive),
+    ])
 }
 
 fn table_rows(rows: Vec<TableRow>) -> impl Iterator<Item = Row<'static>> {
@@ -940,6 +1122,19 @@ fn cyan_bold() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+fn primary_active_tab_style() -> Style {
+    Style::default()
+        .fg(ACTIVE_TAB_FOREGROUND)
+        .bg(ACTIVE_TAB_BACKGROUND)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn secondary_active_tab_style() -> Style {
+    Style::default()
+        .fg(Color::Gray)
+        .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+}
+
 fn status_style(value: &str) -> Style {
     match value {
         "ok" => Style::default().fg(Color::Green),
@@ -957,6 +1152,34 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use tempfile::tempdir;
+
+    fn test_agency(root: &Path) -> Agency {
+        let source = root.join("Skills");
+        let skill = source.join("example");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(skill.join(SKILL_FILE), "example").unwrap();
+        let instructions_source = root.join("agents-template.md");
+        fs::write(&instructions_source, "instructions").unwrap();
+        let config = AgencyConfig::from_options(
+            Some(root.to_path_buf()),
+            Some(source),
+            Vec::new(),
+            true,
+            Some(instructions_source),
+            vec![NamedPath {
+                name: "Runtime".to_owned(),
+                path: root.join("runtime"),
+            }],
+            vec![NamedPath {
+                name: "Codex".to_owned(),
+                path: root.join("AGENTS.md"),
+            }],
+            false,
+            false,
+        )
+        .unwrap();
+        Agency::load(config).unwrap()
+    }
 
     #[test]
     fn builds_side_by_side_myers_diff() {
@@ -979,33 +1202,9 @@ mod tests {
     }
 
     #[test]
-    fn renders_local_sections_with_test_backend() {
+    fn defaults_to_rules_without_saved_tab_state() {
         let root = tempdir().unwrap();
-        let source = root.path().join("Skills");
-        let skill = source.join("example");
-        fs::create_dir_all(&skill).unwrap();
-        fs::write(skill.join(SKILL_FILE), "example").unwrap();
-        let instructions_source = root.path().join("agents-template.md");
-        fs::write(&instructions_source, "instructions").unwrap();
-        let config = AgencyConfig::from_options(
-            Some(root.path().to_path_buf()),
-            Some(source),
-            Vec::new(),
-            true,
-            Some(instructions_source),
-            vec![NamedPath {
-                name: "Runtime".to_owned(),
-                path: root.path().join("runtime"),
-            }],
-            vec![NamedPath {
-                name: "Codex".to_owned(),
-                path: root.path().join("AGENTS.md"),
-            }],
-            false,
-            false,
-        )
-        .unwrap();
-        let app = App::new(Agency::load(config).unwrap());
+        let app = App::with_state_path(test_agency(root.path()), None);
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
 
@@ -1018,9 +1217,91 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
+        assert!(screen.contains("RULES"));
+        assert!(screen.contains("Codex"));
+        assert!(!screen.contains("LOCAL"));
+    }
+
+    #[test]
+    fn restores_last_selected_tabs() {
+        let root = tempdir().unwrap();
+        let state_path = root.path().join("state/ui.json");
+        let mut app = App::with_state_path(test_agency(root.path()), Some(state_path.clone()));
+        app.switch_primary_tab();
+        app.switch_skills_tab();
+
+        let restored = App::with_state_path(test_agency(root.path()), Some(state_path));
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| render(frame, &restored)).unwrap();
+
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(screen.contains("Upstream"));
+        assert!(screen.contains("0 sources"));
+    }
+
+    #[test]
+    fn renders_skills_tab_with_local_and_upstream_subtabs() {
+        let root = tempdir().unwrap();
+        let mut app = App::with_state_path(test_agency(root.path()), None);
+        app.switch_primary_tab();
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let rules_tab = screen.find("Rules").unwrap();
+        let skills_tab = screen.find("Skills").unwrap();
+        let local_subtab = screen.find("Local").unwrap();
+        let upstream_subtab = screen.find("Upstream").unwrap();
+        let skill_content = screen.find("example").unwrap();
+
         assert!(screen.contains("Agency"));
-        assert!(screen.contains("AGENTS"));
-        assert!(screen.contains("SKILLS"));
-        assert!(screen.contains("example"));
+        assert!(screen.contains("Agency (0.0.1)"));
+        let skills_start = text_width(RULES_TAB_LABEL);
+        let active_tab_cell = terminal.backend().buffer().cell((skills_start, 0)).unwrap();
+        assert_eq!(active_tab_cell.bg, ACTIVE_TAB_BACKGROUND);
+        assert!(!screen.contains('╭'));
+        assert!(rules_tab < skills_tab);
+        assert!(skills_tab < local_subtab);
+        assert!(local_subtab < upstream_subtab);
+        assert!(upstream_subtab < skill_content);
+        assert!(!screen.contains("AGENTS"));
+    }
+
+    #[test]
+    fn hides_agency_label_before_it_overlaps_tabs() {
+        let root = tempdir().unwrap();
+        let app = App::with_state_path(test_agency(root.path()), None);
+        let width = primary_tabs_width() + HEADER_MINIMUM_GAP + text_width(APP_LABEL) - 1;
+        let backend = TestBackend::new(width, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(screen.contains("Rules"));
+        assert!(screen.contains("Skills"));
+        assert!(!screen.contains(APP_LABEL));
     }
 }
