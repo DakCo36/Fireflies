@@ -1,11 +1,16 @@
 mod agency;
+mod agent;
+mod config;
+mod skills;
+mod terminal;
 mod tui;
 
 use std::path::PathBuf;
 
-use agency::{Agency, AgencyConfig, NamedPath, OutputFormat};
+use agency::{Agency, OutputFormat};
 use anyhow::Result;
 use clap::Parser;
+use config::{AgencyConfig, NamedPath};
 
 const AGENCY_HOME_ENV: &str = "AGENCY_HOME";
 
@@ -37,7 +42,7 @@ struct Cli {
 
     #[arg(
         long,
-        help = "Source AGENTS template file. Defaults to HOME/agents-template.md."
+        help = "Instruction source file. Defaults to HOME/agents-template.md."
     )]
     agents_source: Option<PathBuf>,
 
@@ -51,7 +56,7 @@ struct Cli {
     #[arg(
         long,
         value_parser = parse_named_path,
-        help = "AGENTS target in NAME=PATH format. Can be repeated."
+        help = "Agent Instruction path in NAME=PATH format. Can be repeated."
     )]
     agents_target: Vec<NamedPath>,
 
@@ -120,7 +125,7 @@ fn main() -> Result<()> {
     };
     print!("{}", agency.render(format)?);
 
-    if !agency.source().exists {
+    if !agency.skills().source().exists {
         std::process::exit(2);
     }
     Ok(())
