@@ -7,7 +7,7 @@ use directories::BaseDirs;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 use serde::{Deserialize, Serialize};
 
@@ -28,7 +28,6 @@ const APP_LABEL: &str = concat!("Agency (", env!("CARGO_PKG_VERSION"), ")");
 const AGENT_TAB_LABEL: &str = " Agent ";
 const SKILLS_TAB_LABEL: &str = " Skills ";
 const HEADER_MINIMUM_GAP: u16 = 2;
-const TAB_BAR_BACKGROUND: Color = Color::Rgb(40, 42, 50);
 const ACTIVE_TAB_BACKGROUND: Color = Color::Rgb(57, 60, 70);
 const ACTIVE_TAB_FOREGROUND: Color = Color::Rgb(245, 245, 247);
 const INACTIVE_TAB_FOREGROUND: Color = Color::Rgb(174, 176, 184);
@@ -292,38 +291,19 @@ fn save_ui_state(path: &Path, state: &UiState) -> Result<()> {
 }
 
 fn render(frame: &mut Frame, app: &App) {
-    let [header, content, footer] = Layout::vertical([
-        Constraint::Length(TAB_LINE_HEIGHT),
-        Constraint::Min(5),
-        Constraint::Length(4),
-    ])
-    .areas(frame.area());
+    let [header, content] =
+        Layout::vertical([Constraint::Length(TAB_LINE_HEIGHT), Constraint::Min(5)])
+            .areas(frame.area());
     render_header(frame, header, app);
 
     match app.active_tab {
         ActiveTab::Agent => app.agent_tab.render(frame, content, app.agency.agents()),
         ActiveTab::Skills => app.skills_tab.render(frame, content, app.agency.skills()),
     }
-
-    let logs = app
-        .logs
-        .iter()
-        .rev()
-        .take(2)
-        .rev()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
-    frame.render_widget(
-        Paragraph::new(logs).block(Block::default().title("Log").borders(Borders::ALL)),
-        footer,
-    );
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let bar_style = Style::default()
-        .fg(INACTIVE_TAB_FOREGROUND)
-        .bg(TAB_BAR_BACKGROUND);
+    let bar_style = Style::default().fg(INACTIVE_TAB_FOREGROUND);
     frame.render_widget(Block::default().style(bar_style), area);
 
     let active_style = Style::default()
@@ -493,6 +473,7 @@ mod tests {
         assert!(screen.contains("Codex"));
         assert!(screen.contains("Language, Git Convention"));
         assert!(!screen.contains("example"));
+        assert!(!screen.contains("Log"));
     }
 
     #[test]
@@ -533,14 +514,24 @@ mod tests {
         );
         assert_eq!(
             terminal.backend().buffer().cell((7, 0)).unwrap().bg,
-            TAB_BAR_BACKGROUND
+            Color::Reset
+        );
+        let version_start = 100 - text_width(APP_LABEL);
+        assert_eq!(
+            terminal
+                .backend()
+                .buffer()
+                .cell((version_start, 0))
+                .unwrap()
+                .bg,
+            Color::Reset
         );
 
         app.active_tab = ActiveTab::Skills;
         terminal.draw(|frame| render(frame, &app)).unwrap();
         assert_eq!(
             terminal.backend().buffer().cell((1, 0)).unwrap().bg,
-            TAB_BAR_BACKGROUND
+            Color::Reset
         );
         assert_eq!(
             terminal.backend().buffer().cell((7, 0)).unwrap().bg,
