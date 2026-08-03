@@ -1,134 +1,18 @@
-mod instructions;
-mod skills;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
-use directories::BaseDirs;
+use anyhow::Result;
 use serde::Serialize;
 
-pub use instructions::InstructionRow;
-pub use skills::{SkillSet, TableRow};
-
-const UPSTREAM_LOCAL_FOLDER: &str = "matt-pocock";
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NamedPath {
-    pub name: String,
-    pub path: PathBuf,
-}
-
-impl NamedPath {
-    pub fn parse(value: &str) -> Result<Self> {
-        let Some((name, path)) = value.split_once('=') else {
-            bail!("target must use NAME=PATH format");
-        };
-        let name = name.trim();
-        if name.is_empty() {
-            bail!("target name cannot be empty");
-        }
-        Ok(Self {
-            name: name.to_owned(),
-            path: PathBuf::from(path),
-        })
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct AgencyConfig {
-    pub source: PathBuf,
-    pub upstream_sources: Vec<NamedPath>,
-    pub targets: Vec<NamedPath>,
-    pub instructions_source: PathBuf,
-    pub instruction_targets: Vec<NamedPath>,
-    pub use_frontmatter_name: bool,
-}
-
-impl AgencyConfig {
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_options(
-        home: Option<PathBuf>,
-        source: Option<PathBuf>,
-        upstream_sources: Vec<NamedPath>,
-        no_upstream: bool,
-        instructions_source: Option<PathBuf>,
-        targets: Vec<NamedPath>,
-        instruction_targets: Vec<NamedPath>,
-        include_codex_system: bool,
-        use_frontmatter_name: bool,
-    ) -> Result<Self> {
-        let home = home.map(expand_path).transpose()?;
-        let requires_home = source.is_none()
-            || instructions_source.is_none()
-            || (!no_upstream && upstream_sources.is_empty());
-        if home.is_none() && requires_home {
-            bail!("--home or $AGENCY_HOME is required when source paths are not provided");
-        }
-
-        let source = match source {
-            Some(path) => expand_path(path)?,
-            None => home.as_ref().expect("home validated").join("Skills"),
-        };
-        let instructions_source = match instructions_source {
-            Some(path) => expand_path(path)?,
-            None => home
-                .as_ref()
-                .expect("home validated")
-                .join("agents-template.md"),
-        };
-
-        let upstream_sources = if no_upstream {
-            Vec::new()
-        } else if upstream_sources.is_empty() {
-            vec![NamedPath {
-                name: "matt-pocock".to_owned(),
-                path: home
-                    .as_ref()
-                    .expect("home validated")
-                    .join("Upstream/matt-pocock-skills"),
-            }]
-        } else {
-            expand_named_paths(upstream_sources)?
-        };
-
-        let mut targets = if targets.is_empty() {
-            default_skill_targets()?
-        } else {
-            expand_named_paths(targets)?
-        };
-        if include_codex_system {
-            targets.push(NamedPath {
-                name: "Codex System".to_owned(),
-                path: home_relative(".codex/skills/.system")?,
-            });
-        }
-
-        let instruction_targets = if instruction_targets.is_empty() {
-            default_instruction_targets()?
-        } else {
-            expand_named_paths(instruction_targets)?
-        };
-
-        Ok(Self {
-            source,
-            upstream_sources,
-            targets,
-            instructions_source,
-            instruction_targets,
-            use_frontmatter_name,
-        })
-    }
-}
+use crate::agent::Agents;
+use crate::config::AgencyConfig;
+use crate::skills::{self, SkillSet, Skills, TableRow};
 
 #[derive(Clone, Debug)]
 pub struct Agency {
-    config: AgencyConfig,
-    source: SkillSet,
-    upstream_sources: Vec<(String, SkillSet)>,
-    targets: Vec<(String, SkillSet)>,
-    instructions: Vec<InstructionRow>,
+    agents: Agents,
+    skills: Skills,
     report: Report,
 }
 
@@ -171,142 +55,42 @@ pub enum OutputFormat {
 
 impl Agency {
     pub fn load(config: AgencyConfig) -> Result<Self> {
-        let source = skills::collect(&config.source, config.use_frontmatter_name)?;
-        let upstream_sources = config
-            .upstream_sources
-            .iter()
-            .map(|target| {
-                skills::collect(&target.path, config.use_frontmatter_name)
-                    .map(|skills| (target.name.clone(), skills))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let targets = config
-            .targets
-            .iter()
-            .map(|target| {
-                skills::collect(&target.path, config.use_frontmatter_name)
-                    .map(|skills| (target.name.clone(), skills))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let instructions =
-            instructions::rows(&config.instructions_source, &config.instruction_targets)?;
-        let report = build_report(&source, &targets)?;
-
+        let agents = Agents::load(config.instruction_source, config.agents)?;
+        let skills = Skills::load(
+            config.skill_source,
+            config.upstream_skill_sources,
+            config.skill_targets,
+            config.use_frontmatter_name,
+        )?;
+        let report = build_report(skills.source(), skills.targets())?;
         Ok(Self {
-            config,
-            source,
-            upstream_sources,
-            targets,
-            instructions,
+            agents,
+            skills,
             report,
         })
     }
 
     pub fn reload(&mut self) -> Result<()> {
-        *self = Self::load(self.config.clone())?;
+        self.agents.reload()?;
+        self.skills.reload()?;
+        self.report = build_report(self.skills.source(), self.skills.targets())?;
         Ok(())
     }
 
-    pub fn source(&self) -> &SkillSet {
-        &self.source
+    pub(crate) fn agents(&self) -> &Agents {
+        &self.agents
     }
 
-    pub fn targets(&self) -> &[(String, SkillSet)] {
-        &self.targets
+    pub(crate) fn agents_mut(&mut self) -> &mut Agents {
+        &mut self.agents
     }
 
-    pub fn upstream_sources(&self) -> &[(String, SkillSet)] {
-        &self.upstream_sources
+    pub(crate) fn skills(&self) -> &Skills {
+        &self.skills
     }
 
-    pub fn instructions(&self) -> &[InstructionRow] {
-        &self.instructions
-    }
-
-    pub fn instructions_source(&self) -> &Path {
-        &self.config.instructions_source
-    }
-
-    pub fn local_rows(&self) -> Result<(Vec<String>, Vec<TableRow>)> {
-        skills::local_rows(&self.source, &self.targets)
-    }
-
-    pub fn upstream_rows(&self) -> Result<(Vec<String>, Vec<TableRow>)> {
-        skills::upstream_rows(&self.source, &self.upstream_sources, UPSTREAM_LOCAL_FOLDER)
-    }
-
-    pub fn sync_instruction(&mut self, target_name: &str) -> Result<PathBuf> {
-        let target = self
-            .config
-            .instruction_targets
-            .iter()
-            .find(|target| target.name == target_name)
-            .with_context(|| format!("unknown instruction target: {target_name}"))?;
-        instructions::sync(&self.config.instructions_source, &target.path)?;
-        let path = target.path.clone();
-        self.reload()?;
-        Ok(path)
-    }
-
-    pub fn copy_skill(
-        &mut self,
-        row: &TableRow,
-        target_name: &str,
-        overwrite: bool,
-    ) -> Result<PathBuf> {
-        let source = row
-            .source_path
-            .as_deref()
-            .with_context(|| format!("skill has no source: {}", row.skill))?;
-        let target = self
-            .targets
-            .iter()
-            .find(|(name, _)| name == target_name)
-            .with_context(|| format!("unknown skill target: {target_name}"))?;
-        let destination = target.1.root.join(&row.skill);
-        replace_directory(source, &destination, overwrite)?;
-        self.reload()?;
-        Ok(destination)
-    }
-
-    pub fn copy_upstream_to_local(&mut self, row: &TableRow, overwrite: bool) -> Result<PathBuf> {
-        let source = row
-            .source_path
-            .as_deref()
-            .with_context(|| format!("upstream skill has no source: {}", row.skill))?;
-        let destination = self.local_upstream_copy_path(&row.skill);
-        replace_directory(source, &destination, overwrite)?;
-        self.reload()?;
-        Ok(destination)
-    }
-
-    pub fn delete_skill(&mut self, row: &TableRow, target_name: &str) -> Result<PathBuf> {
-        let target = self
-            .targets
-            .iter()
-            .find(|(name, _)| name == target_name)
-            .with_context(|| format!("unknown skill target: {target_name}"))?;
-        let destination = row
-            .target_paths
-            .get(target_name)
-            .cloned()
-            .unwrap_or_else(|| skills::target_path(&target.1, &row.skill));
-        if !destination.exists() && !destination.is_symlink() {
-            bail!("skill does not exist: {}", destination.display());
-        }
-        skills::remove_path(&destination)?;
-        self.reload()?;
-        Ok(destination)
-    }
-
-    pub fn upstream_skill_path(&self, skill: &str) -> Option<PathBuf> {
-        self.upstream_sources
-            .iter()
-            .find_map(|(_, source)| skills::source_path(source, skill))
-    }
-
-    pub fn local_upstream_copy_path(&self, skill: &str) -> PathBuf {
-        self.source.root.join(UPSTREAM_LOCAL_FOLDER).join(skill)
+    pub(crate) fn skills_mut(&mut self) -> &mut Skills {
+        &mut self.skills
     }
 
     pub fn render(&self, format: OutputFormat) -> Result<String> {
@@ -318,33 +102,20 @@ impl Agency {
             }
             OutputFormat::List { show_paths } => Ok(render_list(
                 &self.report,
-                &self.source,
-                &self.targets,
+                self.skills.source(),
+                self.skills.targets(),
                 show_paths,
             )),
             OutputFormat::Markdown => {
-                let (headers, rows) = self.local_rows()?;
+                let (headers, rows) = self.skills.local_rows()?;
                 Ok(render_markdown(&headers, &rows))
             }
             OutputFormat::Table => {
-                let (headers, rows) = self.local_rows()?;
+                let (headers, rows) = self.skills.local_rows()?;
                 Ok(render_ascii(&headers, &rows))
             }
         }
     }
-}
-
-fn replace_directory(source: &Path, destination: &Path, overwrite: bool) -> Result<()> {
-    if destination.exists() || destination.is_symlink() {
-        if !overwrite {
-            bail!("destination already exists: {}", destination.display());
-        }
-        skills::remove_path(destination)?;
-    } else if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create target directory {}", parent.display()))?;
-    }
-    skills::copy_directory(source, destination)
 }
 
 fn build_report(source: &SkillSet, targets: &[(String, SkillSet)]) -> Result<Report> {
@@ -540,165 +311,37 @@ fn write_ascii_row(output: &mut String, row: &[String], widths: &[usize]) {
     writeln!(output, "| {} |", cells.join(" | ")).expect("write string");
 }
 
-fn expand_named_paths(paths: Vec<NamedPath>) -> Result<Vec<NamedPath>> {
-    paths
-        .into_iter()
-        .map(|path| {
-            Ok(NamedPath {
-                name: path.name,
-                path: expand_path(path.path)?,
-            })
-        })
-        .collect()
-}
-
-pub fn expand_path(path: impl AsRef<Path>) -> Result<PathBuf> {
-    let path = path.as_ref();
-    let expanded = if path == Path::new("~") {
-        user_home()?
-    } else if let Ok(relative) = path.strip_prefix("~") {
-        user_home()?.join(relative)
-    } else {
-        path.to_path_buf()
-    };
-    if expanded.is_absolute() {
-        Ok(expanded)
-    } else {
-        Ok(std::env::current_dir()
-            .context("resolve current directory")?
-            .join(expanded))
-    }
-}
-
-fn user_home() -> Result<PathBuf> {
-    BaseDirs::new()
-        .map(|dirs| dirs.home_dir().to_path_buf())
-        .context("determine user home directory")
-}
-
-fn home_relative(path: &str) -> Result<PathBuf> {
-    Ok(user_home()?.join(path))
-}
-
-fn default_skill_targets() -> Result<Vec<NamedPath>> {
-    Ok(vec![
-        NamedPath {
-            name: "Claude".to_owned(),
-            path: home_relative(".claude/skills")?,
-        },
-        NamedPath {
-            name: "Codex".to_owned(),
-            path: home_relative(".codex/skills")?,
-        },
-        NamedPath {
-            name: "Gemini".to_owned(),
-            path: home_relative(".gemini/skills")?,
-        },
-        NamedPath {
-            name: "Agent".to_owned(),
-            path: home_relative(".agents/skills")?,
-        },
-    ])
-}
-
-fn default_instruction_targets() -> Result<Vec<NamedPath>> {
-    Ok(vec![
-        NamedPath {
-            name: "Claude".to_owned(),
-            path: home_relative(".claude/CLAUDE.md")?,
-        },
-        NamedPath {
-            name: "Gemini".to_owned(),
-            path: home_relative(".gemini/GEMINI.md")?,
-        },
-        NamedPath {
-            name: "OpenCode".to_owned(),
-            path: home_relative(".config/opencode/AGENTS.md")?,
-        },
-        NamedPath {
-            name: "Agent".to_owned(),
-            path: home_relative(".agents/AGENTS.md")?,
-        },
-        NamedPath {
-            name: "Codex".to_owned(),
-            path: home_relative(".codex/AGENTS.md")?,
-        },
-    ])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::NamedPath;
     use std::fs;
     use tempfile::tempdir;
 
     #[test]
-    fn parses_named_path() {
-        let parsed = NamedPath::parse("Codex=/tmp/codex").unwrap();
-        assert_eq!(parsed.name, "Codex");
-        assert_eq!(parsed.path, PathBuf::from("/tmp/codex"));
-    }
-
-    #[test]
-    fn rejects_named_path_without_name() {
-        assert!(NamedPath::parse("=/tmp/codex").is_err());
-    }
-
-    #[test]
-    fn mutates_skills_and_instructions_through_agency() {
+    fn loads_agents_and_skills() {
         let root = tempdir().unwrap();
-        let source = root.path().join("Skills");
-        let skill = source.join("example");
-        let runtime = root.path().join("runtime");
-        let instructions_source = root.path().join("agents-template.md");
-        let instructions_target = root.path().join("config/AGENTS.md");
+        let skill_source = root.path().join("Skills");
+        let skill = skill_source.join("example");
+        let instruction_source = root.path().join("agents-template.md");
         fs::create_dir_all(&skill).unwrap();
-        fs::write(skill.join("SKILL.md"), "first").unwrap();
-        fs::write(&instructions_source, "shared instructions").unwrap();
-        let config = AgencyConfig::from_options(
-            Some(root.path().to_path_buf()),
-            Some(source),
-            Vec::new(),
-            true,
-            Some(instructions_source),
-            vec![NamedPath {
-                name: "Runtime".to_owned(),
-                path: runtime.clone(),
-            }],
-            vec![NamedPath {
+        fs::write(skill.join("SKILL.md"), "example").unwrap();
+        fs::write(&instruction_source, "# Shared\n\nInstruction").unwrap();
+        let config = AgencyConfig {
+            skill_source,
+            upstream_skill_sources: Vec::new(),
+            skill_targets: Vec::new(),
+            instruction_source,
+            agents: vec![NamedPath {
                 name: "Codex".to_owned(),
-                path: instructions_target.clone(),
+                path: root.path().join("AGENTS.md"),
             }],
-            false,
-            false,
-        )
-        .unwrap();
-        let mut agency = Agency::load(config).unwrap();
-        let row = agency.local_rows().unwrap().1.remove(0);
+            use_frontmatter_name: false,
+        };
 
-        agency.copy_skill(&row, "Runtime", false).unwrap();
-        assert_eq!(
-            fs::read_to_string(runtime.join("example/SKILL.md")).unwrap(),
-            "first"
-        );
+        let agency = Agency::load(config).unwrap();
 
-        fs::write(skill.join("SKILL.md"), "second").unwrap();
-        agency.reload().unwrap();
-        let row = agency.local_rows().unwrap().1.remove(0);
-        agency.copy_skill(&row, "Runtime", true).unwrap();
-        assert_eq!(
-            fs::read_to_string(runtime.join("example/SKILL.md")).unwrap(),
-            "second"
-        );
-
-        let row = agency.local_rows().unwrap().1.remove(0);
-        agency.delete_skill(&row, "Runtime").unwrap();
-        assert!(!runtime.join("example").exists());
-
-        agency.sync_instruction("Codex").unwrap();
-        assert_eq!(
-            fs::read_to_string(instructions_target).unwrap(),
-            "shared instructions\n"
-        );
+        assert_eq!(agency.agents().items().len(), 1);
+        assert_eq!(agency.skills().source().skills.len(), 1);
     }
 }
