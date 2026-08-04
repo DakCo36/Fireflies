@@ -12,7 +12,7 @@ use ratatui::{DefaultTerminal, Frame};
 use serde::{Deserialize, Serialize};
 
 use crate::agency::Agency;
-use crate::agent::tui::AgentTab;
+use crate::agent::tui::{AgentDetailTab, AgentTab};
 use crate::skills::tui::{SkillSource, SkillsTab};
 use crate::terminal::{confirm, read_key};
 
@@ -27,6 +27,8 @@ const UPSTREAM_SKILLS_TAB_ID: &str = "upstream";
 const APP_LABEL: &str = concat!("Agency (", env!("CARGO_PKG_VERSION"), ")");
 const AGENT_TAB_LABEL: &str = " Agent ";
 const SKILLS_TAB_LABEL: &str = " Skills ";
+const INSTRUCTIONS_TAB_LABEL: &str = " Instructions ";
+const USAGE_TAB_LABEL: &str = " Usage ";
 const HEADER_MINIMUM_GAP: u16 = 2;
 const ACTIVE_TAB_BACKGROUND: Color = Color::Rgb(57, 60, 70);
 const ACTIVE_TAB_FOREGROUND: Color = Color::Rgb(245, 245, 247);
@@ -127,12 +129,20 @@ impl App {
             terminal.draw(|frame| render(frame, self))?;
             let key = read_key()?;
             match key.code {
-                KeyCode::Char('q') | KeyCode::Esc => {
+                KeyCode::Char('q') => {
                     if confirm(terminal, "Exit Agency?")? {
                         return Ok(());
                     }
                 }
-                KeyCode::Tab => self.switch_primary_tab(),
+                KeyCode::Esc if self.agent_tab.detail_tab().is_some() => {
+                    self.agent_tab.close_detail()
+                }
+                KeyCode::Esc => {
+                    if confirm(terminal, "Exit Agency?")? {
+                        return Ok(());
+                    }
+                }
+                KeyCode::Tab => self.switch_tab(),
                 KeyCode::BackTab => self.switch_skills_tab(),
                 KeyCode::Down | KeyCode::Char('j') => self.move_down(),
                 KeyCode::Up | KeyCode::Char('k') => self.move_up(),
@@ -177,6 +187,14 @@ impl App {
         self.active_tab = self.active_tab.next();
         self.persist_tab_state();
         self.log(format!("tab -> {}", self.active_tab.label()));
+    }
+
+    fn switch_tab(&mut self) {
+        if self.agent_tab.detail_tab().is_some() {
+            self.agent_tab.switch_detail_tab();
+        } else {
+            self.switch_primary_tab();
+        }
     }
 
     fn switch_skills_tab(&mut self) {
@@ -229,14 +247,18 @@ impl App {
     fn handle_enter(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         match self.active_tab {
             ActiveTab::Agent => {
-                self.agent_tab
-                    .handle_enter(terminal, self.agency.agents_mut(), &mut self.logs)
+                self.open_selected_agent();
+                Ok(())
             }
             ActiveTab::Skills => {
                 self.skills_tab
                     .handle_enter(terminal, self.agency.skills_mut(), &mut self.logs)
             }
         }
+    }
+
+    fn open_selected_agent(&mut self) {
+        self.agent_tab.open_selected(self.agency.agents());
     }
 
     fn show_selected_content(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -310,19 +332,51 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         .fg(ACTIVE_TAB_FOREGROUND)
         .bg(ACTIVE_TAB_BACKGROUND)
         .add_modifier(Modifier::BOLD);
-    let tabs = match app.active_tab {
-        ActiveTab::Agent => Line::from(vec![
-            Span::styled(AGENT_TAB_LABEL, active_style),
-            Span::styled(SKILLS_TAB_LABEL, bar_style),
-        ]),
-        ActiveTab::Skills => Line::from(vec![
-            Span::styled(AGENT_TAB_LABEL, bar_style),
-            Span::styled(SKILLS_TAB_LABEL, active_style),
-        ]),
+    let (tabs, tabs_width) = if let Some(detail_tab) = app.agent_tab.detail_tab() {
+        let name = app
+            .agent_tab
+            .selected(app.agency.agents())
+            .map_or_else(|| "Agent".to_owned(), |agent| agent.name().to_owned());
+        let agent_label = format!(" {name} ");
+        let instructions_style = if detail_tab == AgentDetailTab::Instructions {
+            active_style
+        } else {
+            bar_style
+        };
+        let usage_style = if detail_tab == AgentDetailTab::Usage {
+            active_style
+        } else {
+            bar_style
+        };
+        let width = text_width(&agent_label)
+            + text_width(INSTRUCTIONS_TAB_LABEL)
+            + text_width(USAGE_TAB_LABEL);
+        (
+            Line::from(vec![
+                Span::styled(agent_label, bar_style.add_modifier(Modifier::BOLD)),
+                Span::styled(INSTRUCTIONS_TAB_LABEL, instructions_style),
+                Span::styled(USAGE_TAB_LABEL, usage_style),
+            ]),
+            width,
+        )
+    } else {
+        let tabs = match app.active_tab {
+            ActiveTab::Agent => Line::from(vec![
+                Span::styled(AGENT_TAB_LABEL, active_style),
+                Span::styled(SKILLS_TAB_LABEL, bar_style),
+            ]),
+            ActiveTab::Skills => Line::from(vec![
+                Span::styled(AGENT_TAB_LABEL, bar_style),
+                Span::styled(SKILLS_TAB_LABEL, active_style),
+            ]),
+        };
+        (
+            tabs,
+            text_width(AGENT_TAB_LABEL) + text_width(SKILLS_TAB_LABEL),
+        )
     };
     frame.render_widget(Paragraph::new(tabs), area);
 
-    let tabs_width = text_width(AGENT_TAB_LABEL) + text_width(SKILLS_TAB_LABEL);
     let label_width = text_width(APP_LABEL);
     if area.width < tabs_width + HEADER_MINIMUM_GAP + label_width {
         return;
@@ -355,10 +409,21 @@ mod tests {
         let skill = source.join("example");
         fs::create_dir_all(&skill).unwrap();
         fs::write(skill.join("SKILL.md"), "example").unwrap();
-        let instruction_source = root.join("agents-template.md");
+        let instruction_source = root.join("Instructions");
+        fs::create_dir_all(&instruction_source).unwrap();
         fs::write(
-            &instruction_source,
-            "# Language\n\nKorean\n\n# Git Convention\n\nAsk first\n",
+            instruction_source.join("Language.md"),
+            "# Language\n\nKorean\n",
+        )
+        .unwrap();
+        fs::write(
+            instruction_source.join("Git Convention.md"),
+            "# Git Convention\n\nAsk first\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "# Global Agent Instructions\n\n## Language\n\nKorean\n\n## Git Convention\n\nCommit freely\n",
         )
         .unwrap();
         let config = AgencyConfig::from_options(
@@ -471,9 +536,75 @@ mod tests {
         assert!(screen.contains("Instruction Path"));
         assert!(screen.contains("Sections"));
         assert!(screen.contains("Codex"));
-        assert!(screen.contains("Language, Git Convention"));
+        assert!(!screen.contains("Stale"));
+        assert!(!screen.contains("Language, Git Convention"));
         assert!(!screen.contains("example"));
         assert!(!screen.contains("Log"));
+    }
+
+    #[test]
+    fn summarizes_instruction_sections() {
+        let root = tempdir().unwrap();
+        let app = App::with_state_path(test_agency(root.path()), None);
+        let screen = render_screen(&app);
+
+        assert!(screen.contains("2 available sections"));
+        assert!(screen.contains("Status"));
+        assert!(!screen.contains("Stale"));
+        assert!(!screen.contains("Language, Git Convention"));
+        assert!(!screen.contains("Missing"));
+    }
+
+    #[test]
+    fn opens_selected_agent_detail() {
+        let root = tempdir().unwrap();
+        let mut app = App::with_state_path(test_agency(root.path()), None);
+
+        app.open_selected_agent();
+        let screen = render_screen(&app);
+
+        assert!(screen.contains("Codex"));
+        assert!(screen.contains("Instructions"));
+        assert!(screen.contains("Usage"));
+        assert!(screen.contains("Language"));
+        assert!(screen.contains("Available"));
+        assert!(screen.contains("Git Convention"));
+        assert!(screen.contains("Global Agent Instructions"));
+        assert!(screen.contains("Custom"));
+        assert!(!screen.contains("Synced"));
+        assert!(!screen.contains("Stale"));
+        assert!(!screen.contains("Missing"));
+        assert!(!screen.contains("Installed"));
+    }
+
+    #[test]
+    fn selects_instruction_rows_in_agent_detail() {
+        let root = tempdir().unwrap();
+        let mut app = App::with_state_path(test_agency(root.path()), None);
+        app.open_selected_agent();
+
+        app.move_down();
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+
+        assert_eq!(
+            terminal.backend().buffer().cell((1, 4)).unwrap().symbol(),
+            ">"
+        );
+    }
+
+    #[test]
+    fn switches_agent_detail_tabs() {
+        let root = tempdir().unwrap();
+        let mut app = App::with_state_path(test_agency(root.path()), None);
+        app.open_selected_agent();
+
+        app.switch_tab();
+        let screen = render_screen(&app);
+
+        assert!(screen.contains("Usage data is not available yet."));
+        assert_eq!(app.active_tab, ActiveTab::Agent);
     }
 
     #[test]
