@@ -62,10 +62,7 @@ impl AgencyConfig {
         };
         let instruction_source = match instruction_source {
             Some(path) => expand_path(path)?,
-            None => home
-                .as_ref()
-                .expect("home validated")
-                .join("agents-template.md"),
+            None => home.as_ref().expect("home validated").join("Instructions"),
         };
 
         let upstream_skill_sources = if no_upstream {
@@ -226,5 +223,25 @@ mod tests {
             ["Claude", "Codex", "Gemini", "OpenCode", "Pi.dev"]
         );
         assert!(agents[4].path.ends_with(".pi/agent/AGENTS.md"));
+    }
+
+    #[test]
+    fn defaults_instruction_source_to_instructions_directory() {
+        let home = PathBuf::from("/tmp/agency-home");
+
+        let config = AgencyConfig::from_options(
+            Some(home.clone()),
+            Some(home.join("Skills")),
+            Vec::new(),
+            true,
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(config.instruction_source, home.join("Instructions"));
     }
 }

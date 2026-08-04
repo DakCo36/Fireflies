@@ -23,7 +23,7 @@ struct Cli {
     #[arg(
         long,
         env = AGENCY_HOME_ENV,
-        help = "Agency home containing Skills, Upstream, and agents-template.md. Defaults to $AGENCY_HOME."
+        help = "Agency home containing Skills, Instructions, and Upstream. Defaults to $AGENCY_HOME."
     )]
     home: Option<PathBuf>,
 
@@ -42,7 +42,7 @@ struct Cli {
 
     #[arg(
         long,
-        help = "Instruction source file. Defaults to HOME/agents-template.md."
+        help = "Instruction source directory. Defaults to HOME/Instructions."
     )]
     agents_source: Option<PathBuf>,
 

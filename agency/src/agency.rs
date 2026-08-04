@@ -81,10 +81,6 @@ impl Agency {
         &self.agents
     }
 
-    pub(crate) fn agents_mut(&mut self) -> &mut Agents {
-        &mut self.agents
-    }
-
     pub(crate) fn skills(&self) -> &Skills {
         &self.skills
     }
