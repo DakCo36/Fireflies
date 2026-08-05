@@ -9,7 +9,8 @@
 Agent instruction과 skill 원본을 Claude, Codex, Gemini, OpenCode runtime에 동기화합니다.
 
 ```bash
-cargo install --path agency
+cd agency
+go install ./cmd/agency
 agency --home ~/Dakco/NightWatch/NightWatch/Settings/Agent
 ```
 
@@ -20,8 +21,9 @@ export AGENCY_HOME=~/Dakco/NightWatch/NightWatch/Settings/Agent
 agency
 ```
 
-개발 중에는 `cargo run`으로 실행할 수 있습니다.
+개발 중에는 `go run`으로 실행할 수 있습니다.
 
 ```bash
-cargo run --manifest-path agency/Cargo.toml -- --home "$AGENCY_HOME"
+cd agency
+go run ./cmd/agency --home "$AGENCY_HOME"
 ```
