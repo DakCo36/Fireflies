@@ -3,6 +3,7 @@ package tui_test
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -61,6 +62,42 @@ func TestAgentSummaryOmitsSourceSectionCountTitle(t *testing.T) {
 	}
 }
 
+func TestAgentSummaryShowsInstructionFileExistenceBeforePath(t *testing.T) {
+	agency := testAgency(t)
+	missingView := tui.NewModel(agency, "").View().Content
+	if !strings.Contains(missingView, "✗ ") {
+		t.Fatalf("missing Instruction path has no X indicator:\n%s", missingView)
+	}
+
+	instructionPath := agency.Config.Agents[0].Path
+	if err := os.WriteFile(instructionPath, []byte("# Runtime\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	existingView := tui.NewModel(agency, "").View().Content
+	if !strings.Contains(existingView, "✓ ") {
+		t.Fatalf("existing Instruction path has no check indicator:\n%s", existingView)
+	}
+}
+
+func TestAgentSummaryOmitsSectionsAndStatusWhenInstructionFileIsMissing(t *testing.T) {
+	view := tui.NewModel(testAgency(t), "").View().Content
+	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(view, "")
+	for _, line := range strings.Split(plainView, "\n") {
+		if !strings.Contains(line, "✗ ") {
+			continue
+		}
+		fields := strings.Fields(strings.Trim(line, "│"))
+		if len(fields) >= 2 && fields[len(fields)-2] == "0" && fields[len(fields)-1] == "-" {
+			t.Fatalf("missing Instruction row contains Sections and Status: %q", line)
+		}
+		return
+	}
+	t.Fatal("missing Instruction row not found")
+}
+
 func TestModelOpensAgentDetailAndSwitchesUsageTab(t *testing.T) {
 	model := tui.NewModel(testAgency(t), "")
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
@@ -68,13 +105,19 @@ func TestModelOpensAgentDetailAndSwitchesUsageTab(t *testing.T) {
 
 	updated, _ = model.Update(key(tea.KeyEnter))
 	model = updated.(*tui.Model)
-	for _, text := range []string{"Codex", "Instructions", "Usage", "Language", "Available"} {
+	for _, text := range []string{"Codex", "Instructions", "Usage", "Language", "Missing"} {
 		if !strings.Contains(model.View().Content, text) {
 			t.Fatalf("detail view missing %q:\n%s", text, model.View().Content)
 		}
 	}
+	if strings.Contains(model.View().Content, "Registration") {
+		t.Fatalf("detail view contains redundant Registration column:\n%s", model.View().Content)
+	}
 	if strings.Contains(model.View().Content, "Installed") {
 		t.Fatalf("detail view contains summary columns:\n%s", model.View().Content)
+	}
+	if strings.Contains(model.View().Content, "AGENTS.md") {
+		t.Fatalf("detail view repeats Instruction path:\n%s", model.View().Content)
 	}
 
 	updated, _ = model.Update(key(tea.KeyTab))
@@ -88,6 +131,28 @@ func TestModelOpensAgentDetailAndSwitchesUsageTab(t *testing.T) {
 	if !strings.Contains(model.View().Content, "Installed") {
 		t.Fatalf("Esc did not close detail:\n%s", model.View().Content)
 	}
+}
+
+func TestAgentDetailKeepsInstructionColumnCompact(t *testing.T) {
+	model := tui.NewModel(testAgency(t), "")
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(*tui.Model)
+	updated, _ = model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+
+	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(model.View().Content, "")
+	for _, line := range strings.Split(plainView, "\n") {
+		instructionIndex := strings.Index(line, "Instruction")
+		statusIndex := strings.Index(line, "Status")
+		if instructionIndex < 0 || statusIndex < 0 {
+			continue
+		}
+		if statusIndex-instructionIndex > 42 {
+			t.Fatalf("Instruction column is too wide: %q", line)
+		}
+		return
+	}
+	t.Fatal("Agent detail header row not found")
 }
 
 func TestModelRestoresPersistedTabsAndLegacyRules(t *testing.T) {

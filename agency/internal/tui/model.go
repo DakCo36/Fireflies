@@ -18,11 +18,16 @@ import (
 )
 
 const (
-	appVersion       = "0.0.1"
-	appLabel         = "Agency (" + appVersion + ")"
-	headerMinimumGap = 2
-	defaultWidth     = 80
-	defaultHeight    = 24
+	appVersion              = "0.0.1"
+	appLabel                = "Agency (" + appVersion + ")"
+	headerMinimumGap        = 2
+	defaultWidth            = 80
+	defaultHeight           = 24
+	instructionFound        = "✓"
+	instructionAbsent       = "✗"
+	instructionMinimumWidth = 16
+	instructionMaximumWidth = 40
+	instructionStatusWidth  = 10
 )
 
 type primaryTab int
@@ -319,15 +324,22 @@ func (model *Model) renderAgent() string {
 		if agent.Installed {
 			installed = "Yes"
 		}
-		status := "-"
-		if agent.StaleSectionCount > 0 {
-			status = fmt.Sprintf("%d Stale", agent.StaleSectionCount)
+		sectionCount := ""
+		status := ""
+		instructionIndicator := instructionAbsent
+		if agent.Instruction.Exists {
+			instructionIndicator = instructionFound
+			sectionCount = fmt.Sprint(agent.SectionCount)
+			status = "-"
+			if agent.StaleSectionCount > 0 {
+				status = fmt.Sprintf("%d Stale", agent.StaleSectionCount)
+			}
 		}
 		rows = append(rows, table.Row{
 			agent.Name,
 			installed,
-			displayPath(agent.Instruction.Path),
-			fmt.Sprint(agent.SectionCount),
+			instructionIndicator + " " + displayPath(agent.Instruction.Path),
+			sectionCount,
 			status,
 		})
 	}
@@ -343,19 +355,36 @@ func (model *Model) renderAgentDetail() string {
 		return bordered("", "Usage data is not available yet.", model.width)
 	}
 	columns := []table.Column{
-		{Title: "Instruction", Width: max(32, model.width-34)},
-		{Title: "Registration", Width: 16},
-		{Title: "Status", Width: 12},
+		{Title: "Instruction", Width: instructionColumnWidth(selected.Summaries)},
+		{Title: "Status", Width: instructionStatusWidth},
 	}
 	rows := make([]table.Row, 0, len(selected.Summaries))
 	for _, instruction := range selected.Summaries {
 		rows = append(rows, table.Row{
 			instruction.Heading,
-			string(instruction.Registration),
-			string(instruction.Status),
+			displayInstructionStatus(instruction),
 		})
 	}
-	return renderTable(displayPath(selected.Instruction.Path), columns, rows, model.instructionRow, model.width, model.height-2)
+	return renderTable("", columns, rows, model.instructionRow, model.width, model.height-2)
+}
+
+func displayInstructionStatus(instruction agent.InstructionSummary) string {
+	switch instruction.Registration {
+	case agent.Available:
+		return "Missing"
+	case agent.Custom:
+		return "Custom"
+	default:
+		return string(instruction.Status)
+	}
+}
+
+func instructionColumnWidth(instructions []agent.InstructionSummary) int {
+	width := instructionMinimumWidth
+	for _, instruction := range instructions {
+		width = max(width, lipgloss.Width(instruction.Heading))
+	}
+	return min(width, instructionMaximumWidth)
 }
 
 func (model *Model) renderSkills() string {

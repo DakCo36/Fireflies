@@ -43,6 +43,7 @@ type InstructionSummary struct {
 
 type Instruction struct {
 	Path     string
+	Exists   bool
 	Sections []InstructionSection
 }
 
@@ -78,7 +79,9 @@ func Load(source string, configs []config.NamedPath) (Collection, error) {
 			return Collection{}, err
 		}
 		runtimeContent := ""
+		instructionExists := false
 		if _, err := os.Stat(path); err == nil {
+			instructionExists = true
 			runtimeContent, err = readText(path)
 			if err != nil {
 				return Collection{}, err
@@ -133,6 +136,7 @@ func Load(source string, configs []config.NamedPath) (Collection, error) {
 			Installed: isInstalled(agentConfig.Name),
 			Instruction: Instruction{
 				Path:     path,
+				Exists:   instructionExists,
 				Sections: append([]InstructionSection(nil), sections...),
 			},
 			Summaries:         summaries,
