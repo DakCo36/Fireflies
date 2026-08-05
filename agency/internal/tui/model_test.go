@@ -133,7 +133,7 @@ func TestModelOpensAgentDetailAndSwitchesUsageTab(t *testing.T) {
 	}
 }
 
-func TestAgentDetailKeepsInstructionColumnCompact(t *testing.T) {
+func TestAgentDetailPositionsStatusNearRightEdge(t *testing.T) {
 	model := tui.NewModel(testAgency(t), "")
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(*tui.Model)
@@ -147,8 +147,10 @@ func TestAgentDetailKeepsInstructionColumnCompact(t *testing.T) {
 		if instructionIndex < 0 || statusIndex < 0 {
 			continue
 		}
-		if statusIndex-instructionIndex > 42 {
-			t.Fatalf("Instruction column is too wide: %q", line)
+		rightBorderIndex := strings.LastIndex(line, "│")
+		rightPadding := rightBorderIndex - (statusIndex + len("Status"))
+		if rightPadding < 5 || rightPadding > 7 {
+			t.Fatalf("Status right padding = %d, want about 5: %q", rightPadding, line)
 		}
 		return
 	}

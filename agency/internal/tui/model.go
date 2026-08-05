@@ -18,16 +18,16 @@ import (
 )
 
 const (
-	appVersion              = "0.0.1"
-	appLabel                = "Agency (" + appVersion + ")"
-	headerMinimumGap        = 2
-	defaultWidth            = 80
-	defaultHeight           = 24
-	instructionFound        = "✓"
-	instructionAbsent       = "✗"
-	instructionMinimumWidth = 16
-	instructionMaximumWidth = 40
-	instructionStatusWidth  = 10
+	appVersion               = "0.0.1"
+	appLabel                 = "Agency (" + appVersion + ")"
+	headerMinimumGap         = 2
+	defaultWidth             = 80
+	defaultHeight            = 24
+	instructionFound         = "✓"
+	instructionAbsent        = "✗"
+	instructionMinimumWidth  = 16
+	instructionReservedWidth = 18
+	instructionStatusWidth   = 10
 )
 
 type primaryTab int
@@ -355,7 +355,7 @@ func (model *Model) renderAgentDetail() string {
 		return bordered("", "Usage data is not available yet.", model.width)
 	}
 	columns := []table.Column{
-		{Title: "Instruction", Width: instructionColumnWidth(selected.Summaries)},
+		{Title: "Instruction", Width: instructionColumnWidth(model.width)},
 		{Title: "Status", Width: instructionStatusWidth},
 	}
 	rows := make([]table.Row, 0, len(selected.Summaries))
@@ -379,12 +379,8 @@ func displayInstructionStatus(instruction agent.InstructionSummary) string {
 	}
 }
 
-func instructionColumnWidth(instructions []agent.InstructionSummary) int {
-	width := instructionMinimumWidth
-	for _, instruction := range instructions {
-		width = max(width, lipgloss.Width(instruction.Heading))
-	}
-	return min(width, instructionMaximumWidth)
+func instructionColumnWidth(terminalWidth int) int {
+	return max(instructionMinimumWidth, terminalWidth-instructionReservedWidth)
 }
 
 func (model *Model) renderSkills() string {
