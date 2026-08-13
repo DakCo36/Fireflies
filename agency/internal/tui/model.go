@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/alecthomas/chroma/v2/quick"
+	"github.com/charmbracelet/x/ansi"
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
@@ -18,16 +21,24 @@ import (
 )
 
 const (
-	appVersion               = "0.0.1"
-	appLabel                 = "Agency (" + appVersion + ")"
-	headerMinimumGap         = 2
-	defaultWidth             = 80
-	defaultHeight            = 24
-	instructionFound         = "✓"
-	instructionAbsent        = "✗"
-	instructionMinimumWidth  = 16
-	instructionReservedWidth = 18
-	instructionStatusWidth   = 10
+	appVersion                = "0.0.1"
+	appLabel                  = "Agency (" + appVersion + ")"
+	headerMinimumGap          = 2
+	defaultWidth              = 80
+	defaultHeight             = 24
+	instructionFound          = "✓"
+	instructionAbsent         = "✗"
+	instructionColumnTitle    = "Instruction"
+	instructionTruncationTail = "..."
+	instructionTextPadding    = 2
+	instructionMinimumWidth   = len(instructionColumnTitle) + instructionTextPadding
+	instructionTruncatedWidth = len(instructionTruncationTail) + instructionTextPadding
+	instructionTableOverhead  = 6
+	instructionStatusWidth    = 10
+	deleteInstructionAction   = "delete instruction"
+	markdownLexer             = "markdown"
+	syntaxHighlightFormatter  = "terminal256"
+	syntaxHighlightTheme      = "dracula"
 )
 
 type primaryTab int
@@ -177,6 +188,8 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				model.detailOpen = true
 				model.detailTab = instructionsTab
 				model.instructionRow = 0
+			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == instructionsTab {
+				model.openSelectedInstruction()
 			} else if model.activeTab == skillsTab {
 				model.openSkillsAction()
 			}
@@ -355,13 +368,18 @@ func (model *Model) renderAgentDetail() string {
 		return bordered("", "Usage data is not available yet.", model.width)
 	}
 	columns := []table.Column{
-		{Title: "Instruction", Width: instructionColumnWidth(model.width)},
+		{Title: instructionColumnTitle, Width: instructionColumnWidth(selected.Summaries, model.width)},
 		{Title: "Status", Width: instructionStatusWidth},
 	}
+	instructionWidth := columns[0].Width
 	rows := make([]table.Row, 0, len(selected.Summaries))
 	for _, instruction := range selected.Summaries {
 		rows = append(rows, table.Row{
-			instruction.Heading,
+			ansi.Truncate(
+				instruction.Heading,
+				max(len(instructionTruncationTail), instructionWidth-instructionTextPadding),
+				instructionTruncationTail,
+			),
 			displayInstructionStatus(instruction),
 		})
 	}
@@ -379,8 +397,13 @@ func displayInstructionStatus(instruction agent.InstructionSummary) string {
 	}
 }
 
-func instructionColumnWidth(terminalWidth int) int {
-	return max(instructionMinimumWidth, terminalWidth-instructionReservedWidth)
+func instructionColumnWidth(instructions []agent.InstructionSummary, terminalWidth int) int {
+	width := instructionMinimumWidth
+	for _, instruction := range instructions {
+		width = max(width, lipgloss.Width(instruction.Heading)+instructionTextPadding)
+	}
+	available := max(instructionTruncatedWidth, terminalWidth-instructionStatusWidth-instructionTableOverhead)
+	return min(width, available)
 }
 
 func (model *Model) renderSkills() string {
@@ -604,6 +627,15 @@ func (model *Model) handleActionKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd
 
 func (model *Model) executeAction(choice string) {
 	switch choice {
+	case "view agent":
+		model.openSelectedAgentInstruction()
+	case "delete from agent":
+		instruction := model.selectedInstruction()
+		if instruction == nil || instruction.Registration != agent.Custom {
+			return
+		}
+		model.confirmAction = deleteInstructionAction
+		model.confirmMessage = "Delete " + instruction.Heading + " from Agent?"
 	case "copy":
 		_, _ = model.agency.Skills.Copy(model.actionRow, model.actionTarget, false)
 		model.clampSelections()
@@ -650,6 +682,14 @@ func (model *Model) executeAction(choice string) {
 
 func (model *Model) executeConfirmedAction(action string) {
 	switch action {
+	case deleteInstructionAction:
+		selected := model.selectedAgent()
+		instruction := model.selectedInstruction()
+		if selected != nil && instruction != nil && instruction.Registration == agent.Custom {
+			if agent.DeleteSection(selected.Instruction.Path, instruction.Heading) == nil {
+				_ = model.agency.Reload()
+			}
+		}
 	case "overwrite":
 		_, _ = model.agency.Skills.Copy(model.actionRow, model.actionTarget, true)
 	case "delete":
@@ -708,14 +748,116 @@ func (model *Model) openPager(path, title string) {
 	if err != nil {
 		return
 	}
+	model.openContentPager(string(content), title)
+}
+
+func (model *Model) openContentPager(content, title string) {
 	model.pager = viewport.New(
 		viewport.WithWidth(max(1, model.width-2)),
 		viewport.WithHeight(max(1, model.height-2)),
 	)
 	model.pager.SoftWrap = false
-	model.pager.SetContent(string(content))
+	model.pager.SetContent(content)
 	model.pagerTitle = title
 	model.pagerOpen = true
+}
+
+func (model *Model) openSyntaxHighlightedPager(content, title string) {
+	var rendered bytes.Buffer
+	if err := quick.Highlight(
+		&rendered,
+		content,
+		markdownLexer,
+		syntaxHighlightFormatter,
+		syntaxHighlightTheme,
+	); err == nil {
+		content = strings.TrimSuffix(rendered.String(), "\n")
+	}
+	model.openContentPager(content, title)
+}
+
+func (model *Model) openSelectedInstruction() {
+	instruction := model.selectedInstruction()
+	if instruction == nil {
+		return
+	}
+	if instruction.Registration == agent.Custom {
+		model.actionOpen = true
+		model.actionTitle = instruction.Heading + " · " + displayInstructionStatus(*instruction)
+		model.actionChoices = []string{"view agent", "delete from agent", "cancel"}
+		model.actionIndex = 0
+		return
+	}
+	var content string
+	switch instruction.Registration {
+	case agent.Available:
+		content = "--- Home\n\n" + renderInstructionSection(instruction.Heading, instruction.SourceContent)
+		model.openSyntaxHighlightedPager(content, instruction.Heading+" · "+displayInstructionStatus(*instruction))
+		return
+	case agent.Registered:
+		if instruction.Status == agent.Stale {
+			content = renderUnifiedInstructionDiff(*instruction)
+			model.openContentPager(content, instruction.Heading+" · "+displayInstructionStatus(*instruction))
+		} else {
+			content = "--- Home\n\n" + renderInstructionSection(instruction.Heading, instruction.SourceContent) +
+				"\n\n+++ Agent\n\n" + renderInstructionSection(instruction.Heading, instruction.RuntimeContent)
+			model.openSyntaxHighlightedPager(content, instruction.Heading+" · "+displayInstructionStatus(*instruction))
+		}
+		return
+	default:
+		return
+	}
+}
+
+func (model *Model) selectedInstruction() *agent.InstructionSummary {
+	selected := model.selectedAgent()
+	if selected == nil || model.instructionRow < 0 || model.instructionRow >= len(selected.Summaries) {
+		return nil
+	}
+	return &selected.Summaries[model.instructionRow]
+}
+
+func (model *Model) openSelectedAgentInstruction() {
+	instruction := model.selectedInstruction()
+	if instruction == nil || instruction.Registration != agent.Custom {
+		return
+	}
+	content := "+++ Agent\n\n" + renderInstructionSection(instruction.Heading, instruction.RuntimeContent)
+	model.openSyntaxHighlightedPager(content, instruction.Heading+" · "+displayInstructionStatus(*instruction))
+}
+
+func renderInstructionSection(heading, content string) string {
+	section := "# " + heading
+	if content != "" {
+		section += "\n\n" + content
+	}
+	return section
+}
+
+func renderUnifiedInstructionDiff(instruction agent.InstructionSummary) string {
+	left := strings.Split(renderInstructionSection(instruction.Heading, instruction.SourceContent), "\n")
+	right := strings.Split(renderInstructionSection(instruction.Heading, instruction.RuntimeContent), "\n")
+	deleted := lipgloss.NewStyle().Foreground(lipgloss.Red)
+	inserted := lipgloss.NewStyle().Foreground(lipgloss.Green)
+	hunk := lipgloss.NewStyle().Foreground(lipgloss.Cyan)
+	lines := []string{
+		deleted.Render("--- Home"),
+		inserted.Render("+++ Agent"),
+		hunk.Render(fmt.Sprintf("@@ -1,%d +1,%d @@", len(left), len(right))),
+	}
+	for _, row := range BuildDiffRows(left, right) {
+		switch row.Kind {
+		case DiffDelete:
+			lines = append(lines, deleted.Render("-"+row.Left))
+		case DiffInsert:
+			lines = append(lines, inserted.Render("+"+row.Right))
+		case DiffChange:
+			lines = append(lines, deleted.Render("-"+row.Left), inserted.Render("+"+row.Right))
+		default:
+			lines = append(lines, " "+row.Left)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (model *Model) openUpstreamLocalDiff() {

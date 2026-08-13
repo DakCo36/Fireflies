@@ -29,9 +29,26 @@ func TestLoadClassifiesDirectoryInstructionsInSourceOrder(t *testing.T) {
 
 	got := loaded.Items[0].Summaries
 	want := []agent.InstructionSummary{
-		{Heading: "Git Convention", Registration: agent.Registered, Status: agent.Stale},
-		{Heading: "Language", Registration: agent.Registered, Status: agent.Synced},
-		{Heading: "Custom", Registration: agent.Custom, Status: agent.NoStatus},
+		{
+			Heading:        "Git Convention",
+			Registration:   agent.Registered,
+			Status:         agent.Stale,
+			SourceContent:  "Ask first",
+			RuntimeContent: "Commit freely",
+		},
+		{
+			Heading:        "Language",
+			Registration:   agent.Registered,
+			Status:         agent.Synced,
+			SourceContent:  "Korean",
+			RuntimeContent: "Korean",
+		},
+		{
+			Heading:        "Custom",
+			Registration:   agent.Custom,
+			Status:         agent.NoStatus,
+			RuntimeContent: "Local only",
+		},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Summaries = %#v, want %#v", got, want)
@@ -58,6 +75,23 @@ func TestLoadSupportsLegacySingleFileSource(t *testing.T) {
 	}
 	if loaded.Items[0].Summaries[0].Heading != "Global Agent Instructions" {
 		t.Fatalf("Summaries = %#v", loaded.Items[0].Summaries)
+	}
+}
+
+func TestDeleteSectionPreservesOtherSections(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "AGENTS.md")
+	writeFile(t, path, "# First\n\none\n\n# Custom\n\nlocal only\n\n# Last\n\nthree\n")
+
+	if err := agent.DeleteSection(path, "Custom"); err != nil {
+		t.Fatalf("DeleteSection() error = %v", err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "# First\n\none\n\n# Last\n\nthree\n"
+	if string(content) != want {
+		t.Fatalf("DeleteSection() content = %q, want %q", content, want)
 	}
 }
 

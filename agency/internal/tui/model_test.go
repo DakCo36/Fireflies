@@ -133,8 +133,16 @@ func TestModelOpensAgentDetailAndSwitchesUsageTab(t *testing.T) {
 	}
 }
 
-func TestAgentDetailPositionsStatusNearRightEdge(t *testing.T) {
-	model := tui.NewModel(testAgency(t), "")
+func TestAgentDetailKeepsInstructionStatusGapCompact(t *testing.T) {
+	agency := testAgency(t)
+	heading := "Long Instruction Heading"
+	if err := os.WriteFile(filepath.Join(agency.Config.InstructionSource, heading+".md"), []byte("# "+heading+"\n\nContent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := tui.NewModel(agency, "")
 	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	model = updated.(*tui.Model)
 	updated, _ = model.Update(key(tea.KeyEnter))
@@ -142,19 +150,191 @@ func TestAgentDetailPositionsStatusNearRightEdge(t *testing.T) {
 
 	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(model.View().Content, "")
 	for _, line := range strings.Split(plainView, "\n") {
-		instructionIndex := strings.Index(line, "Instruction")
-		statusIndex := strings.Index(line, "Status")
-		if instructionIndex < 0 || statusIndex < 0 {
+		headingIndex := strings.Index(line, heading)
+		statusIndex := strings.Index(line, "Missing")
+		if headingIndex < 0 || statusIndex < 0 {
 			continue
 		}
-		rightBorderIndex := strings.LastIndex(line, "│")
-		rightPadding := rightBorderIndex - (statusIndex + len("Status"))
-		if rightPadding < 5 || rightPadding > 7 {
-			t.Fatalf("Status right padding = %d, want about 5: %q", rightPadding, line)
+		gap := statusIndex - (headingIndex + len(heading))
+		if gap < 4 || gap > 6 {
+			t.Fatalf("Instruction/Status gap = %d, want 4-6: %q", gap, line)
 		}
 		return
 	}
-	t.Fatal("Agent detail header row not found")
+	t.Fatal("Agent detail instruction row not found")
+}
+
+func TestAgentDetailTruncatesLongInstructionOnNarrowScreen(t *testing.T) {
+	agency := testAgency(t)
+	heading := "Very Long Instruction Heading That Does Not Fit"
+	if err := os.WriteFile(filepath.Join(agency.Config.InstructionSource, heading+".md"), []byte("# "+heading+"\n\nContent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := tui.NewModel(agency, "")
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 40, Height: 30})
+	model = updated.(*tui.Model)
+	updated, _ = model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+
+	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(model.View().Content, "")
+	for _, line := range strings.Split(plainView, "\n") {
+		statusIndex := strings.Index(line, "Missing")
+		ellipsisIndex := strings.Index(line, "...")
+		if statusIndex < 0 || ellipsisIndex < 0 {
+			continue
+		}
+		if strings.Contains(line, heading) {
+			t.Fatalf("Long instruction was not truncated: %q", line)
+		}
+		gap := statusIndex - (ellipsisIndex + len("..."))
+		if gap < 4 {
+			t.Fatalf("Truncated Instruction/Status gap = %d, want at least 4: %q", gap, line)
+		}
+		return
+	}
+	t.Fatal("Truncated Agent detail instruction row not found")
+}
+
+func TestAgentInstructionMissingOpensHomeContent(t *testing.T) {
+	model := openAgentInstruction(tui.NewModel(testAgency(t), ""), 0)
+
+	view := model.View().Content
+	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(view, "")
+	for _, text := range []string{"Language · Missing", "--- Home", "# Language", "Korean"} {
+		if !strings.Contains(plainView, text) {
+			t.Fatalf("Missing instruction pager missing %q:\n%s", text, view)
+		}
+	}
+	if strings.Contains(view, "+++ Agent") {
+		t.Fatalf("Missing instruction pager contains Agent content:\n%s", view)
+	}
+}
+
+func TestAgentInstructionCustomOpensActionMenu(t *testing.T) {
+	agency := testAgency(t)
+	writeAgentInstruction(t, agency, "# Custom\n\nLocal only\n")
+	model := openAgentInstruction(tui.NewModel(agency, ""), 1)
+
+	view := model.View().Content
+	for _, text := range []string{"Custom · Custom", "view agent", "delete from agent", "cancel"} {
+		if !strings.Contains(view, text) {
+			t.Fatalf("Custom instruction action menu missing %q:\n%s", text, view)
+		}
+	}
+	for _, text := range []string{"add to home", "Local only"} {
+		if strings.Contains(view, text) {
+			t.Fatalf("Custom instruction action menu contains %q:\n%s", text, view)
+		}
+	}
+}
+
+func TestAgentInstructionCustomHighlightsRawMarkdown(t *testing.T) {
+	agency := testAgency(t)
+	writeAgentInstruction(t, agency, "# Custom\n\n```yaml\nlanguage: Korean\nenabled: true\n```\n")
+	model := openAgentInstruction(tui.NewModel(agency, ""), 1)
+	updated, _ := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+
+	view := model.View().Content
+	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(view, "")
+	for _, text := range []string{"Custom · Custom", "Agent", "# Custom", "```yaml", "language:", "Korean", "enabled:", "true"} {
+		if !strings.Contains(plainView, text) {
+			t.Fatalf("Custom instruction pager missing %q:\n%s", text, view)
+		}
+	}
+	if !strings.Contains(view, "\x1b[") {
+		t.Fatalf("Custom instruction pager has no syntax highlighting:\n%s", view)
+	}
+}
+
+func TestAgentInstructionCustomDeletesSectionAfterConfirmation(t *testing.T) {
+	agency := testAgency(t)
+	writeAgentInstruction(t, agency, "# Language\n\nKorean\n\n# Custom\n\nLocal only\n")
+	model := openAgentInstruction(tui.NewModel(agency, ""), 1)
+	updated, _ := model.Update(key(tea.KeyRight))
+	model = updated.(*tui.Model)
+	updated, _ = model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if !strings.Contains(model.View().Content, "Delete Custom from Agent?") {
+		t.Fatalf("Custom instruction delete confirmation missing:\n%s", model.View().Content)
+	}
+
+	updated, _ = model.Update(key('y'))
+	model = updated.(*tui.Model)
+	content, err := os.ReadFile(agency.Config.Agents[0].Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "# Language\n\nKorean") {
+		t.Fatalf("Delete removed retained section:\n%s", content)
+	}
+	for _, text := range []string{"# Custom", "Local only"} {
+		if strings.Contains(string(content), text) {
+			t.Fatalf("Delete retained %q:\n%s", text, content)
+		}
+		if strings.Contains(model.View().Content, text) {
+			t.Fatalf("Reloaded instruction view retained %q:\n%s", text, model.View().Content)
+		}
+	}
+}
+
+func TestAgentInstructionSyncedOpensBothContents(t *testing.T) {
+	agency := testAgency(t)
+	writeAgentInstruction(t, agency, "# Language\n\nKorean\n")
+	model := openAgentInstruction(tui.NewModel(agency, ""), 0)
+
+	view := model.View().Content
+	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(view, "")
+	for _, text := range []string{"Language · Synced", "--- Home", "+++ Agent"} {
+		if !strings.Contains(plainView, text) {
+			t.Fatalf("Synced instruction pager missing %q:\n%s", text, view)
+		}
+	}
+	if strings.Count(plainView, "# Language") != 2 || strings.Count(plainView, "Korean") != 2 {
+		t.Fatalf("Synced instruction pager does not show both contents:\n%s", view)
+	}
+}
+
+func TestAgentInstructionStaleOpensUnifiedDiff(t *testing.T) {
+	agency := testAgency(t)
+	writeAgentInstruction(t, agency, "# Language\n\nEnglish\n")
+	model := openAgentInstruction(tui.NewModel(agency, ""), 0)
+
+	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(model.View().Content, "")
+	for _, text := range []string{"Language · Stale", "--- Home", "+++ Agent", "-Korean", "+English"} {
+		if !strings.Contains(plainView, text) {
+			t.Fatalf("Stale instruction diff missing %q:\n%s", text, plainView)
+		}
+	}
+	if strings.Contains(plainView, " │ ") {
+		t.Fatalf("Stale instruction uses side-by-side diff:\n%s", plainView)
+	}
+}
+
+func openAgentInstruction(model *tui.Model, row int) *tui.Model {
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	model = updated.(*tui.Model)
+	updated, _ = model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	for range row {
+		updated, _ = model.Update(key(tea.KeyDown))
+		model = updated.(*tui.Model)
+	}
+	updated, _ = model.Update(key(tea.KeyEnter))
+	return updated.(*tui.Model)
+}
+
+func writeAgentInstruction(t *testing.T, agency *app.Agency, content string) {
+	t.Helper()
+	if err := os.WriteFile(agency.Config.Agents[0].Path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestModelRestoresPersistedTabsAndLegacyRules(t *testing.T) {
