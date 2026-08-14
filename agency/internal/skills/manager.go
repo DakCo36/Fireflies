@@ -51,6 +51,30 @@ func (manager *Manager) Reload() error {
 	return nil
 }
 
+func (manager *Manager) SourceRows() []TableRow {
+	var rows []TableRow
+	for _, source := range manager.sources {
+		for _, skill := range source.Skills.Skills {
+			displayName := source.Name + ":" + skill.Name
+			status := "Valid"
+			if skill.ValidationError != "" {
+				status = "Invalid"
+			}
+			rows = append(rows, TableRow{
+				Skill:           skill.Name,
+				DisplayName:     displayName,
+				SourceName:      source.Name,
+				SourcePath:      skill.Path,
+				Cells:           []string{displayName, status},
+				Origin:          "source",
+				ValidationError: skill.ValidationError,
+			})
+		}
+	}
+	sort.Slice(rows, func(left, right int) bool { return rows[left].DisplayName < rows[right].DisplayName })
+	return rows
+}
+
 func (manager *Manager) Rows() ([]string, []TableRow, error) {
 	headers := []string{"Skill"}
 	for _, target := range manager.targets {
@@ -129,6 +153,100 @@ func (manager *Manager) Rows() ([]string, []TableRow, error) {
 		rows = append(rows, row)
 	}
 	return headers, rows, nil
+}
+
+func (manager *Manager) RowsForTarget(targetName string) ([]TableRow, error) {
+	headers, rows, err := manager.Rows()
+	if err != nil {
+		return nil, err
+	}
+	targetColumn := -1
+	for index, header := range headers {
+		if header == targetName {
+			targetColumn = index
+			break
+		}
+	}
+	if targetColumn < 0 {
+		return nil, fmt.Errorf("unknown skill target: %s", targetName)
+	}
+	filtered := make([]TableRow, len(rows))
+	for index, row := range rows {
+		row.Cells = []string{row.DisplayName, row.Cells[targetColumn]}
+		filtered[index] = row
+	}
+	return filtered, nil
+}
+
+func (manager *Manager) CreateSourceSkill(sourceName, name string) (string, error) {
+	if !skillNamePattern.MatchString(name) {
+		return "", fmt.Errorf("invalid skill name %q", name)
+	}
+	source, found := findNamedSkillSet(manager.sources, sourceName)
+	if !found {
+		return "", fmt.Errorf("unknown skill source: %s", sourceName)
+	}
+	path := filepath.Join(source.Root, name)
+	if err := os.Mkdir(path, 0o755); err != nil {
+		return "", fmt.Errorf("create skill source %s: %w", path, err)
+	}
+	template := "---\nname: " + name + "\ndescription: \n---\n"
+	if err := os.WriteFile(filepath.Join(path, skillFilename), []byte(template), 0o644); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("write skill source %s: %w", path, err)
+	}
+	if err := manager.Reload(); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func (manager *Manager) RenameSourceSkill(row TableRow, name string) (string, error) {
+	if row.SourcePath == "" {
+		return "", fmt.Errorf("skill has no configured source: %s", row.Skill)
+	}
+	if !skillNamePattern.MatchString(name) {
+		return "", fmt.Errorf("invalid skill name %q", name)
+	}
+	destination := filepath.Join(filepath.Dir(row.SourcePath), name)
+	if destination == row.SourcePath {
+		return destination, nil
+	}
+	if _, err := os.Lstat(destination); err == nil {
+		return "", fmt.Errorf("skill source already exists: %s", destination)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	manifest := filepath.Join(row.SourcePath, skillFilename)
+	content, err := os.ReadFile(manifest)
+	if err != nil {
+		return "", fmt.Errorf("read skill source %s: %w", manifest, err)
+	}
+	updated, err := replaceSkillName(content, name)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(row.SourcePath, destination); err != nil {
+		return "", fmt.Errorf("rename skill source %s to %s: %w", row.SourcePath, destination, err)
+	}
+	if err := os.WriteFile(filepath.Join(destination, skillFilename), updated, 0o644); err != nil {
+		_ = os.Rename(destination, row.SourcePath)
+		return "", fmt.Errorf("update skill source name: %w", err)
+	}
+	if err := manager.Reload(); err != nil {
+		return "", err
+	}
+	return destination, nil
+}
+
+func (manager *Manager) DeleteSourceSkill(row TableRow) error {
+	if row.SourcePath == "" {
+		return fmt.Errorf("skill has no configured source: %s", row.Skill)
+	}
+	if err := RemovePath(row.SourcePath); err != nil {
+		return err
+	}
+	return manager.Reload()
 }
 
 func (manager *Manager) Copy(row TableRow, targetName string, overwrite bool) (string, error) {

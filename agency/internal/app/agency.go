@@ -9,10 +9,15 @@ import (
 type Agency struct {
 	Config config.Config
 	Agents agent.Collection
+	Rules  []agent.RuleSummary
 	Skills *skills.Manager
 }
 
 func Load(configuration config.Config) (*Agency, error) {
+	rules, err := agent.LoadRuleSources(configuration.RuleSources)
+	if err != nil {
+		return nil, err
+	}
 	ruleTargets, skillTargets := targets(configuration.Agents)
 	agents, err := agent.Load(configuration.RuleSources, ruleTargets)
 	if err != nil {
@@ -22,15 +27,20 @@ func Load(configuration config.Config) (*Agency, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Agency{Config: configuration, Agents: agents, Skills: skillManager}, nil
+	return &Agency{Config: configuration, Agents: agents, Rules: rules, Skills: skillManager}, nil
 }
 
 func (agency *Agency) Reload() error {
+	rules, err := agent.LoadRuleSources(agency.Config.RuleSources)
+	if err != nil {
+		return err
+	}
 	ruleTargets, _ := targets(agency.Config.Agents)
 	agents, err := agent.Load(agency.Config.RuleSources, ruleTargets)
 	if err != nil {
 		return err
 	}
+	agency.Rules = rules
 	agency.Agents = agents
 	return agency.Skills.Reload()
 }

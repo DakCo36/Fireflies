@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -17,6 +18,7 @@ import (
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
+	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/skills"
 )
 
@@ -36,6 +38,7 @@ const (
 	ruleTruncatedWidth       = len(ruleTruncationTail) + ruleTextPadding
 	ruleTableOverhead        = 6
 	ruleStatusWidth          = 10
+	skillStatusColumnWidth   = 10
 	deleteRuleAction         = "delete rule"
 	overwriteRuleAction      = "overwrite rule"
 	markdownLexer            = "markdown"
@@ -43,10 +46,13 @@ const (
 	syntaxHighlightTheme     = "dracula"
 )
 
+var invalidTextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
+
 type primaryTab int
 
 const (
 	agentTab primaryTab = iota
+	ruleSourcesTab
 	skillsTab
 )
 
@@ -54,11 +60,16 @@ type detailTab int
 
 const (
 	rulesTab detailTab = iota
+	agentSkillsTab
 	usageTab
 )
 
 type uiState struct {
 	PrimaryTab string `json:"primary_tab"`
+}
+
+type editorFinishedMsg struct {
+	err error
 }
 
 type Model struct {
@@ -69,8 +80,9 @@ type Model struct {
 	detailTab      detailTab
 	agentRow       int
 	ruleRow        int
+	sourceRuleRow  int
 	skillRow       int
-	skillColumn    int
+	agentSkillRow  int
 	confirmQuit    bool
 	confirmAction  string
 	confirmMessage string
@@ -80,6 +92,14 @@ type Model struct {
 	actionIndex    int
 	actionRow      skills.TableRow
 	actionTarget   string
+	inputOpen      bool
+	inputTitle     string
+	inputAction    string
+	inputError     string
+	inputValue     string
+	inputSource    config.NamedPath
+	pendingCreate  string
+	errorMessage   string
 	pagerOpen      bool
 	pagerTitle     string
 	pager          viewport.Model
@@ -124,6 +144,10 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		if message.String() == "ctrl+c" {
 			return model, tea.Quit
 		}
+		if model.errorMessage != "" {
+			model.errorMessage = ""
+			return model, nil
+		}
 		if model.pagerOpen {
 			switch message.String() {
 			case "q", "esc", "enter":
@@ -133,6 +157,27 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			var command tea.Cmd
 			model.pager, command = model.pager.Update(message)
 			return model, command
+		}
+		if model.inputOpen {
+			switch message.String() {
+			case "esc":
+				model.inputOpen = false
+				model.inputError = ""
+				return model, nil
+			case "enter":
+				return model, model.submitInput()
+			case "backspace", "ctrl+h":
+				value := []rune(model.inputValue)
+				if len(value) > 0 {
+					model.inputValue = string(value[:len(value)-1])
+				}
+				return model, nil
+			}
+			value := []rune(message.String())
+			if len(value) == 1 && value[0] >= ' ' {
+				model.inputValue += string(value[0])
+			}
+			return model, nil
 		}
 		if model.confirmQuit {
 			model.confirmQuit = false
@@ -157,19 +202,15 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			model.confirmQuit = true
 		case "tab":
 			if model.detailOpen {
-				model.detailTab = (model.detailTab + 1) % 2
+				model.detailTab = (model.detailTab + 1) % 3
 			} else {
-				model.activeTab = (model.activeTab + 1) % 2
+				model.activeTab = (model.activeTab + 1) % 3
 				model.persistState()
 			}
 		case "down", "j":
 			model.moveDown()
 		case "up", "k":
 			model.moveUp()
-		case "right", "l":
-			model.moveRight()
-		case "left", "h":
-			model.moveLeft()
 		case "enter":
 			if model.activeTab == agentTab && !model.detailOpen && model.selectedAgentExists() {
 				model.detailOpen = true
@@ -177,8 +218,12 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				model.ruleRow = 0
 			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == rulesTab {
 				model.openSelectedRule()
+			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == agentSkillsTab {
+				model.openAgentSkillAction()
+			} else if model.activeTab == ruleSourcesTab {
+				model.openRuleSourceAction()
 			} else if model.activeTab == skillsTab {
-				model.openSkillsAction()
+				model.openSkillSourceAction()
 			}
 		case "esc":
 			if model.detailOpen {
@@ -187,12 +232,26 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				model.confirmQuit = true
 			}
 		case "r", "R":
-			if model.agency.Reload() == nil {
-				model.clampSelections()
+			if err := model.agency.Reload(); err != nil {
+				model.errorMessage = err.Error()
+				break
 			}
+			model.clampSelections()
 		case "v":
 			model.openSelectedContent()
+		case "n":
+			model.beginSourceCreate()
 		}
+	case editorFinishedMsg:
+		if message.err != nil {
+			model.errorMessage = message.err.Error()
+			return model, nil
+		}
+		if err := model.agency.Reload(); err != nil {
+			model.errorMessage = err.Error()
+			return model, nil
+		}
+		model.clampSelections()
 	}
 	return model, nil
 }
@@ -209,14 +268,25 @@ func (model *Model) View() tea.View {
 	}
 	header := model.renderHeader()
 	var content string
-	if model.activeTab == agentTab {
+	switch model.activeTab {
+	case agentTab:
 		content = model.renderAgent()
-	} else {
-		content = model.renderSkills()
+	case ruleSourcesTab:
+		content = model.renderRuleSources()
+	default:
+		content = model.renderSkillSources()
 	}
 	background := header + "\n" + content
 	modal := ""
-	if model.confirmQuit {
+	if model.errorMessage != "" {
+		modal = bordered("Error", model.errorMessage+"\n\nPress any key to close", min(model.width, max(50, model.width*70/100)))
+	} else if model.inputOpen {
+		content := "> " + model.inputValue + "█"
+		if model.inputError != "" {
+			content += "\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f")).Render(model.inputError)
+		}
+		modal = bordered(model.inputTitle, content+"\n\nEnter submit  Esc cancel", min(model.width, max(50, model.width*70/100)))
+	} else if model.confirmQuit {
 		modal = bordered(
 			"Confirm",
 			"Exit Agency?\n\nPress y to confirm, any other key to cancel",
@@ -262,24 +332,35 @@ func (model *Model) renderHeader() string {
 			name = selected.Name
 		}
 		rulesStyle := inactiveStyle
+		skillsStyle := inactiveStyle
 		usageStyle := inactiveStyle
-		if model.detailTab == rulesTab {
+		switch model.detailTab {
+		case rulesTab:
 			rulesStyle = activeStyle
-		} else {
+		case agentSkillsTab:
+			skillsStyle = activeStyle
+		case usageTab:
 			usageStyle = activeStyle
 		}
 		tabs = inactiveStyle.Bold(true).Render(" "+name+" ") +
 			rulesStyle.Render(" Rules ") +
+			skillsStyle.Render(" Skills ") +
 			usageStyle.Render(" Usage ")
 	} else {
-		agentStyle := inactiveStyle
+		agentsStyle := inactiveStyle
+		rulesStyle := inactiveStyle
 		skillsStyle := inactiveStyle
-		if model.activeTab == agentTab {
-			agentStyle = activeStyle
-		} else {
+		switch model.activeTab {
+		case agentTab:
+			agentsStyle = activeStyle
+		case ruleSourcesTab:
+			rulesStyle = activeStyle
+		case skillsTab:
 			skillsStyle = activeStyle
 		}
-		tabs = agentStyle.Render(" Agent ") + skillsStyle.Render(" Skills ")
+		tabs = agentsStyle.Render(" Agents ") +
+			rulesStyle.Render(" Rules ") +
+			skillsStyle.Render(" Skills ")
 	}
 	if lipgloss.Width(tabs)+headerMinimumGap+lipgloss.Width(appLabel) > model.width {
 		return tabs
@@ -338,13 +419,35 @@ func (model *Model) renderAgent() string {
 	return renderTable("", columns, rows, model.agentRow, model.width, model.height-2)
 }
 
+func (model *Model) renderRuleSources() string {
+	columns := []table.Column{
+		{Title: "Rule", Width: ruleColumnWidth(model.agency.Rules, model.width)},
+		{Title: "Status", Width: ruleStatusWidth},
+	}
+	rows := make([]table.Row, 0, len(model.agency.Rules))
+	for _, rule := range model.agency.Rules {
+		name := ruleDisplayName(rule)
+		status := "Valid"
+		if rule.Status == agent.Invalid {
+			name = invalidTextStyle.Render(name)
+			status = invalidTextStyle.Render(string(agent.Invalid))
+		}
+		rows = append(rows, table.Row{name, status})
+	}
+	title := fmt.Sprintf("Rules — %d sources", len(model.agency.Config.RuleSources))
+	return renderTable(title, columns, rows, model.sourceRuleRow, model.width, model.height-2)
+}
+
 func (model *Model) renderAgentDetail() string {
 	selected := model.selectedAgent()
 	if selected == nil {
 		return ""
 	}
-	if model.detailTab == usageTab {
+	switch model.detailTab {
+	case usageTab:
 		return bordered("", "Usage data is not available yet.", model.width)
+	case agentSkillsTab:
+		return model.renderAgentSkills(selected.Name)
 	}
 	columns := []table.Column{
 		{Title: ruleColumnTitle, Width: ruleColumnWidth(selected.Summaries, model.width)},
@@ -361,9 +464,8 @@ func (model *Model) renderAgentDetail() string {
 		)
 		status := displayRuleStatus(rule)
 		if rule.Status == agent.Invalid {
-			invalidStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
-			heading = invalidStyle.Render(heading)
-			status = invalidStyle.Render(status)
+			heading = invalidTextStyle.Render(heading)
+			status = invalidTextStyle.Render(status)
 		}
 		rows = append(rows, table.Row{
 			heading,
@@ -371,6 +473,28 @@ func (model *Model) renderAgentDetail() string {
 		})
 	}
 	return renderTable("", columns, rows, model.ruleRow, model.width, model.height-2)
+}
+
+func (model *Model) renderAgentSkills(targetName string) string {
+	sourceRows, err := model.agency.Skills.RowsForTarget(targetName)
+	if err != nil {
+		return "failed to build Agent skill rows"
+	}
+	columns := []table.Column{
+		{Title: "Skill", Width: max(10, model.width-skillStatusColumnWidth-ruleTableOverhead)},
+		{Title: "Status", Width: skillStatusColumnWidth},
+	}
+	rows := make([]table.Row, 0, len(sourceRows))
+	for _, row := range sourceRows {
+		name := row.DisplayName
+		status := row.Cells[1]
+		if row.ValidationError != "" {
+			name = invalidTextStyle.Render(name)
+			status = invalidTextStyle.Render(status)
+		}
+		rows = append(rows, table.Row{name, status})
+	}
+	return renderTable("", columns, rows, model.agentSkillRow, model.width, model.height-2)
 }
 
 func displayRuleStatus(rule agent.RuleSummary) string {
@@ -397,91 +521,34 @@ func ruleColumnWidth(rules []agent.RuleSummary, terminalWidth int) int {
 }
 
 func ruleDisplayName(rule agent.RuleSummary) string {
+	heading := rule.Heading
+	if heading == "" {
+		heading = rule.Filename
+	}
 	if rule.SourceName == "" {
-		return rule.Heading
+		return heading
 	}
-	return rule.SourceName + ruleNamespace + rule.Heading
+	return rule.SourceName + ruleNamespace + heading
 }
 
-func (model *Model) renderSkills() string {
-	headers, rows, err := model.agency.Skills.Rows()
-	if err != nil {
-		return "failed to build skill rows"
+func (model *Model) renderSkillSources() string {
+	columns := []table.Column{
+		{Title: "Skill", Width: max(10, model.width-skillStatusColumnWidth-ruleTableOverhead)},
+		{Title: "Status", Width: skillStatusColumnWidth},
 	}
-	columns := makeColumns(headers, model.width)
-	title := fmt.Sprintf("Skills — %d sources", len(model.agency.Skills.Sources()))
-	return renderSkillRows(title, columns, rows, model.skillRow, model.skillColumn, true, model.width, model.height-2)
-}
-
-func renderSkillRows(
-	title string,
-	columns []table.Column,
-	sourceRows []skills.TableRow,
-	selectedRow, selectedColumn int,
-	cellSelection bool,
-	width, height int,
-) string {
-	rows := make([]table.Row, len(sourceRows))
-	for rowIndex, row := range sourceRows {
-		cells := make([]string, len(row.Cells))
-		for columnIndex, cell := range row.Cells {
-			style := lipgloss.NewStyle()
-			if columnIndex >= 2 {
-				style = skillStatusStyle(cell)
-			}
-			if cellSelection && rowIndex == selectedRow && columnIndex == selectedColumn {
-				style = style.Reverse(true)
-			}
-			cells[columnIndex] = style.Render(cell)
+	sourceRows := model.agency.Skills.SourceRows()
+	rows := make([]table.Row, 0, len(sourceRows))
+	for _, row := range sourceRows {
+		name := row.DisplayName
+		status := row.Cells[1]
+		if row.ValidationError != "" {
+			name = invalidTextStyle.Render(name)
+			status = invalidTextStyle.Render(status)
 		}
-		rows[rowIndex] = table.Row(cells)
+		rows = append(rows, table.Row{name, status})
 	}
-	if !cellSelection {
-		return renderTable(title, columns, rows, selectedRow, width, height)
-	}
-	styles := table.DefaultStyles()
-	styles.Header = styles.Header.Foreground(lipgloss.Cyan).Bold(true)
-	styles.Selected = lipgloss.NewStyle().Bold(true)
-	tableModel := table.New(
-		table.WithColumns(columns),
-		table.WithRows(rows),
-		table.WithWidth(max(1, width-2)),
-		table.WithHeight(max(2, height-2)),
-		table.WithFocused(true),
-		table.WithStyles(styles),
-	)
-	tableModel.SetCursor(selectedRow)
-	return bordered(title, tableModel.View(), width)
-}
-
-func skillStatusStyle(status string) lipgloss.Style {
-	switch status {
-	case "ok":
-		return lipgloss.NewStyle().Foreground(lipgloss.Green)
-	case "missing":
-		return lipgloss.NewStyle().Foreground(lipgloss.Yellow)
-	case "overwrite":
-		return lipgloss.NewStyle().Foreground(lipgloss.Magenta)
-	case "extra":
-		return lipgloss.NewStyle().Foreground(lipgloss.Blue)
-	case "invalid":
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
-	default:
-		return lipgloss.NewStyle()
-	}
-}
-
-func makeColumns(headers []string, width int) []table.Column {
-	columns := make([]table.Column, len(headers))
-	remaining := max(10, width-4)
-	for index, header := range headers {
-		columnWidth := 10
-		if index == 0 {
-			columnWidth = max(20, remaining-10*max(1, len(headers)-1))
-		}
-		columns[index] = table.Column{Title: header, Width: columnWidth}
-	}
-	return columns
+	title := fmt.Sprintf("Skills — %d sources", len(model.agency.Config.SkillSources))
+	return renderTable(title, columns, rows, model.skillRow, model.width, model.height-2)
 }
 
 func renderTable(title string, columns []table.Column, rows []table.Row, selected, width, height int) string {
@@ -538,29 +605,54 @@ func (model *Model) selectedAgentExists() bool {
 	return model.agentRow >= 0 && model.agentRow < len(model.agency.Agents.Items)
 }
 
-func (model *Model) openSkillsAction() {
-	headers, rows, err := model.agency.Skills.Rows()
-	if err != nil || model.skillRow >= len(rows) {
+func (model *Model) openRuleSourceAction() {
+	if model.sourceRuleRow < 0 || model.sourceRuleRow >= len(model.agency.Rules) {
 		return
 	}
-	row := rows[model.skillRow]
-	if model.skillColumn < 1 {
-		path := row.SourcePath
-		if path == "" {
-			for _, target := range model.agency.Skills.Targets() {
-				if candidate := row.TargetPaths[target.Name]; candidate != "" {
-					path = candidate
-					break
-				}
-			}
-		}
-		model.openSkillPager(path, row.Skill)
+	rule := model.agency.Rules[model.sourceRuleRow]
+	model.actionOpen = true
+	model.actionTitle = ruleDisplayName(rule)
+	model.actionChoices = []string{"edit source", "view source", "rename", "delete source", "cancel"}
+	model.actionIndex = 0
+}
+
+func (model *Model) selectedSourceRule() *agent.RuleSummary {
+	if model.sourceRuleRow < 0 || model.sourceRuleRow >= len(model.agency.Rules) {
+		return nil
+	}
+	return &model.agency.Rules[model.sourceRuleRow]
+}
+
+func (model *Model) openSkillSourceAction() {
+	rows := model.agency.Skills.SourceRows()
+	if model.skillRow < 0 || model.skillRow >= len(rows) {
 		return
 	}
-	if model.skillColumn >= len(headers) {
+	model.actionOpen = true
+	model.actionTitle = rows[model.skillRow].DisplayName
+	model.actionChoices = []string{"edit source", "view source", "rename", "delete source", "cancel"}
+	model.actionIndex = 0
+}
+
+func (model *Model) selectedSourceSkill() *skills.TableRow {
+	rows := model.agency.Skills.SourceRows()
+	if model.skillRow < 0 || model.skillRow >= len(rows) {
+		return nil
+	}
+	return &rows[model.skillRow]
+}
+
+func (model *Model) openAgentSkillAction() {
+	selected := model.selectedAgent()
+	if selected == nil {
 		return
 	}
-	status := row.Cells[model.skillColumn]
+	rows, err := model.agency.Skills.RowsForTarget(selected.Name)
+	if err != nil || model.agentSkillRow >= len(rows) {
+		return
+	}
+	row := rows[model.agentSkillRow]
+	status := row.Cells[1]
 	choices := []string{"view runtime", "delete", "cancel"}
 	if status == "missing" {
 		choices = []string{"copy", "view source", "cancel"}
@@ -576,10 +668,11 @@ func (model *Model) openSkillsAction() {
 	model.actionChoices = choices
 	model.actionIndex = 0
 	model.actionRow = row
-	model.actionTarget = headers[model.skillColumn]
+	model.actionTarget = selected.Name
 }
 
 func (model *Model) handleActionKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	var command tea.Cmd
 	switch message.String() {
 	case "esc", "q":
 		model.actionOpen = false
@@ -590,15 +683,25 @@ func (model *Model) handleActionKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd
 	case "enter":
 		choice := model.actionChoices[model.actionIndex]
 		model.actionOpen = false
-		model.executeAction(choice)
+		command = model.executeAction(choice)
 	}
-	return model, nil
+	return model, command
 }
 
-func (model *Model) executeAction(choice string) {
+func (model *Model) executeAction(choice string) tea.Cmd {
+	if model.pendingCreate != "" {
+		model.selectCreateSource(choice)
+		return nil
+	}
+	if model.activeTab == ruleSourcesTab {
+		return model.executeRuleSourceAction(choice)
+	}
+	if model.activeTab == skillsTab {
+		return model.executeSkillSourceAction(choice)
+	}
 	if model.activeTab == agentTab && model.detailOpen && model.detailTab == rulesTab {
 		model.executeRuleAction(choice)
-		return
+		return nil
 	}
 	switch choice {
 	case "copy":
@@ -630,6 +733,164 @@ func (model *Model) executeAction(choice string) {
 		}
 		model.openSkillPager(path, title)
 	}
+	return nil
+}
+
+func (model *Model) beginSourceCreate() {
+	var kind string
+	var sources []config.NamedPath
+	switch model.activeTab {
+	case ruleSourcesTab:
+		kind = "rule"
+		sources = model.agency.Config.RuleSources
+	case skillsTab:
+		kind = "skill"
+		sources = model.agency.Config.SkillSources
+	default:
+		return
+	}
+	if len(sources) == 0 {
+		return
+	}
+	if len(sources) == 1 {
+		model.openCreateInput(kind, sources[0])
+		return
+	}
+	model.pendingCreate = kind
+	model.actionOpen = true
+	model.actionTitle = "Choose " + sourceKindLabel(kind) + " source"
+	model.actionChoices = make([]string, 0, len(sources)+1)
+	for _, source := range sources {
+		model.actionChoices = append(model.actionChoices, source.Name)
+	}
+	model.actionChoices = append(model.actionChoices, "cancel")
+	model.actionIndex = 0
+}
+
+func (model *Model) selectCreateSource(choice string) {
+	kind := model.pendingCreate
+	model.pendingCreate = ""
+	if choice == "cancel" {
+		return
+	}
+	var sources []config.NamedPath
+	if kind == "rule" {
+		sources = model.agency.Config.RuleSources
+	} else {
+		sources = model.agency.Config.SkillSources
+	}
+	for _, source := range sources {
+		if source.Name == choice {
+			model.openCreateInput(kind, source)
+			return
+		}
+	}
+}
+
+func (model *Model) openCreateInput(kind string, source config.NamedPath) {
+	model.inputSource = source
+	title := "Create " + sourceKindLabel(kind) + " source in " + source.Name
+	model.openInput(title, "create "+kind, "")
+}
+
+func sourceKindLabel(kind string) string {
+	if kind == "rule" {
+		return "Rule"
+	}
+	return "Skill"
+}
+
+func (model *Model) executeRuleSourceAction(choice string) tea.Cmd {
+	rule := model.selectedSourceRule()
+	if rule == nil {
+		return nil
+	}
+	switch choice {
+	case "edit source":
+		return model.openEditor(rule.SourcePath)
+	case "view source":
+		model.openSyntaxHighlightedPager(rule.SourceContent, ruleDisplayName(*rule))
+	case "rename":
+		model.openInput("Rename Rule source (current: "+rule.Filename+")", "rename rule", "")
+	case "delete source":
+		model.confirmAction = "delete rule source"
+		model.confirmMessage = "Delete Rule source " + rule.SourcePath + "?"
+	}
+	return nil
+}
+
+func (model *Model) executeSkillSourceAction(choice string) tea.Cmd {
+	row := model.selectedSourceSkill()
+	if row == nil {
+		return nil
+	}
+	switch choice {
+	case "edit source":
+		return model.openEditor(filepath.Join(row.SourcePath, "SKILL.md"))
+	case "view source":
+		model.openSkillPager(row.SourcePath, row.DisplayName)
+	case "rename":
+		model.openInput("Rename Skill source (current: "+row.Skill+")", "rename skill", "")
+	case "delete source":
+		model.confirmAction = "delete skill source"
+		model.confirmMessage = "Delete Skill source " + row.SourcePath + "?"
+	}
+	return nil
+}
+
+func (model *Model) openEditor(path string) tea.Cmd {
+	editor := os.Getenv("VISUAL")
+	if editor == "" {
+		editor = os.Getenv("EDITOR")
+	}
+	arguments := strings.Fields(editor)
+	if len(arguments) == 0 {
+		model.errorMessage = "$VISUAL or $EDITOR is required"
+		return nil
+	}
+	command := exec.Command(arguments[0], append(arguments[1:], path)...)
+	return tea.ExecProcess(command, func(err error) tea.Msg {
+		return editorFinishedMsg{err: err}
+	})
+}
+
+func (model *Model) openInput(title, action, value string) {
+	model.inputOpen = true
+	model.inputTitle = title
+	model.inputAction = action
+	model.inputError = ""
+	model.inputValue = value
+}
+
+func (model *Model) submitInput() tea.Cmd {
+	value := strings.TrimSpace(model.inputValue)
+	var err error
+	switch model.inputAction {
+	case "create rule":
+		_, err = agent.CreateSourceRule(model.inputSource, value)
+	case "rename rule":
+		if rule := model.selectedSourceRule(); rule != nil {
+			_, err = agent.RenameSourceRule(*rule, value)
+		}
+	case "rename skill":
+		if row := model.selectedSourceSkill(); row != nil {
+			_, err = model.agency.Skills.RenameSourceSkill(*row, value)
+		}
+	case "create skill":
+		_, err = model.agency.Skills.CreateSourceSkill(model.inputSource.Name, value)
+	}
+	if err != nil {
+		model.inputError = err.Error()
+		return nil
+	}
+	model.inputOpen = false
+	model.inputError = ""
+	if err := model.agency.Reload(); err != nil {
+		model.errorMessage = err.Error()
+		return nil
+	}
+	model.clampSelections()
+	return nil
 }
 
 func (model *Model) executeRuleAction(choice string) {
@@ -684,37 +945,74 @@ func (model *Model) executeConfirmedAction(action string) {
 		_, _ = model.agency.Skills.Copy(model.actionRow, model.actionTarget, true)
 	case "delete":
 		_, _ = model.agency.Skills.Delete(model.actionRow, model.actionTarget)
+	case "delete rule source":
+		if rule := model.selectedSourceRule(); rule != nil {
+			if err := agent.DeleteSourceRule(*rule); err != nil {
+				model.errorMessage = err.Error()
+				break
+			}
+			if err := model.agency.Reload(); err != nil {
+				model.errorMessage = err.Error()
+			}
+		}
+	case "delete skill source":
+		if row := model.selectedSourceSkill(); row != nil {
+			if err := model.agency.Skills.DeleteSourceSkill(*row); err != nil {
+				model.errorMessage = err.Error()
+				break
+			}
+			if err := model.agency.Reload(); err != nil {
+				model.errorMessage = err.Error()
+			}
+		}
 	}
 	model.clampSelections()
 }
 
 func (model *Model) openSelectedContent() {
-	if model.activeTab == agentTab {
-		if selected := model.selectedAgent(); selected != nil {
+	switch model.activeTab {
+	case agentTab:
+		selected := model.selectedAgent()
+		if selected == nil {
+			return
+		}
+		if !model.detailOpen {
 			model.openPager(selected.Rule.Path, selected.Name)
+			return
 		}
-		return
-	}
-	headers, rows, err := model.agency.Skills.Rows()
-	if err != nil || model.skillRow >= len(rows) {
-		return
-	}
-	row := rows[model.skillRow]
-	path := row.SourcePath
-	if model.skillColumn >= 1 && model.skillColumn < len(headers) {
-		if runtime := row.TargetPaths[headers[model.skillColumn]]; runtime != "" {
-			path = runtime
-		}
-	}
-	if path == "" {
-		for _, target := range model.agency.Skills.Targets() {
-			if candidate := row.TargetPaths[target.Name]; candidate != "" {
-				path = candidate
-				break
+		if model.detailTab == rulesTab {
+			rule := model.selectedRule()
+			if rule == nil {
+				return
 			}
+			if rule.RuntimeContent != "" {
+				model.openSyntaxHighlightedPager(rule.RuntimeContent, rule.Heading+" · Agent")
+			} else {
+				model.openSyntaxHighlightedPager(rule.SourceContent, rule.Heading+" · Source")
+			}
+			return
+		}
+		if model.detailTab == agentSkillsTab {
+			rows, err := model.agency.Skills.RowsForTarget(selected.Name)
+			if err != nil || model.agentSkillRow >= len(rows) {
+				return
+			}
+			row := rows[model.agentSkillRow]
+			path := row.TargetPaths[selected.Name]
+			if path == "" {
+				path = row.SourcePath
+			}
+			model.openSkillPager(path, row.DisplayName)
+		}
+	case ruleSourcesTab:
+		if rule := model.selectedSourceRule(); rule != nil {
+			model.openSyntaxHighlightedPager(rule.SourceContent, ruleDisplayName(*rule))
+		}
+	case skillsTab:
+		if row := model.selectedSourceSkill(); row != nil {
+			model.openSkillPager(row.SourcePath, row.DisplayName)
 		}
 	}
-	model.openSkillPager(path, row.Skill)
 }
 
 func (model *Model) openSkillPager(directory, title string) {
@@ -911,54 +1209,53 @@ func (model *Model) moveDown() {
 			if selected != nil {
 				model.ruleRow = nextIndex(model.ruleRow, len(selected.Summaries))
 			}
+		} else if model.detailOpen && model.detailTab == agentSkillsTab {
+			selected := model.selectedAgent()
+			if selected != nil {
+				if rows, err := model.agency.Skills.RowsForTarget(selected.Name); err == nil {
+					model.agentSkillRow = nextIndex(model.agentSkillRow, len(rows))
+				}
+			}
 		} else if !model.detailOpen {
 			model.agentRow = nextIndex(model.agentRow, len(model.agency.Agents.Items))
 		}
 		return
 	}
-	_, rows, err := model.agency.Skills.Rows()
-	if err == nil {
-		model.skillRow = nextIndex(model.skillRow, len(rows))
+	if model.activeTab == ruleSourcesTab {
+		model.sourceRuleRow = nextIndex(model.sourceRuleRow, len(model.agency.Rules))
+		return
 	}
+	model.skillRow = nextIndex(model.skillRow, len(model.agency.Skills.SourceRows()))
 }
 
 func (model *Model) moveUp() {
 	if model.activeTab == agentTab {
 		if model.detailOpen && model.detailTab == rulesTab {
 			model.ruleRow = max(0, model.ruleRow-1)
+		} else if model.detailOpen && model.detailTab == agentSkillsTab {
+			model.agentSkillRow = max(0, model.agentSkillRow-1)
 		} else if !model.detailOpen {
 			model.agentRow = max(0, model.agentRow-1)
 		}
 		return
 	}
-	model.skillRow = max(0, model.skillRow-1)
-}
-
-func (model *Model) moveRight() {
-	if model.activeTab != skillsTab {
+	if model.activeTab == ruleSourcesTab {
+		model.sourceRuleRow = max(0, model.sourceRuleRow-1)
 		return
 	}
-	headers, _, err := model.agency.Skills.Rows()
-	if err == nil {
-		model.skillColumn = nextIndex(model.skillColumn, len(headers))
-	}
-}
-
-func (model *Model) moveLeft() {
-	if model.activeTab == skillsTab {
-		model.skillColumn = max(0, model.skillColumn-1)
-	}
+	model.skillRow = max(0, model.skillRow-1)
 }
 
 func (model *Model) clampSelections() {
 	model.agentRow = clampIndex(model.agentRow, len(model.agency.Agents.Items))
 	if selected := model.selectedAgent(); selected != nil {
 		model.ruleRow = clampIndex(model.ruleRow, len(selected.Summaries))
+		if rows, err := model.agency.Skills.RowsForTarget(selected.Name); err == nil {
+			model.agentSkillRow = clampIndex(model.agentSkillRow, len(rows))
+		}
 	}
-	if headers, rows, err := model.agency.Skills.Rows(); err == nil {
-		model.skillRow = clampIndex(model.skillRow, len(rows))
-		model.skillColumn = clampIndex(model.skillColumn, len(headers))
-	}
+	model.sourceRuleRow = clampIndex(model.sourceRuleRow, len(model.agency.Rules))
+	model.skillRow = clampIndex(model.skillRow, len(model.agency.Skills.SourceRows()))
 }
 
 func nextIndex(current, count int) int {
@@ -981,7 +1278,10 @@ func (model *Model) restoreState() {
 	if json.Unmarshal(content, &state) != nil {
 		return
 	}
-	if state.PrimaryTab == "skills" {
+	switch state.PrimaryTab {
+	case "rules":
+		model.activeTab = ruleSourcesTab
+	case "skills":
 		model.activeTab = skillsTab
 	}
 }
@@ -990,8 +1290,11 @@ func (model *Model) persistState() {
 	if model.statePath == "" {
 		return
 	}
-	state := uiState{PrimaryTab: "agent"}
-	if model.activeTab == skillsTab {
+	state := uiState{PrimaryTab: "agents"}
+	switch model.activeTab {
+	case ruleSourcesTab:
+		state.PrimaryTab = "rules"
+	case skillsTab:
 		state.PrimaryTab = "skills"
 	}
 	content, err := json.MarshalIndent(state, "", "  ")

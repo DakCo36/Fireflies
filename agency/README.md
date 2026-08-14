@@ -82,3 +82,13 @@ Read [Git Convention](/absolute/path/Rules/git-convention.md).
 TUI에는 `mattpocock:deploy`처럼 source namespace를 표시하고 runtime에는 `deploy`로 복사합니다. 같은 이름을 가진 여러 source skill은 서로 다른 agent에 설치할 수 있습니다. 같은 agent에서 provider를 바꾸면 기존 runtime skill을 확인 후 overwrite합니다.
 
 Skill directory명과 `SKILL.md` frontmatter의 `name`은 같아야 합니다. 다르면 invalid 상태로 표시되며 복사할 수 없습니다.
+
+## TUI
+
+상단의 `Agents`, `Rules`, `Skills`는 책임이 분리되어 있습니다.
+
+- `Rules`: 설정된 Rule source의 파일을 조회, 생성, 수정, 이름 변경, 삭제합니다.
+- `Skills`: 설정된 Skill source의 bundle을 조회, 생성, 수정, 이름 변경, 삭제합니다.
+- `Agents`: 선택한 Agent에 Rule과 Skill을 적용하고 runtime 상태를 비교하거나 제거합니다. `Usage`는 이후 사용량 수집 기능을 위한 영역입니다.
+
+`Rules`와 `Skills`에서 `n`으로 새 source 항목을 만들고, `Enter`로 action을 선택합니다. 수정은 `$VISUAL`, 없으면 `$EDITOR`를 사용합니다. `v`는 선택 항목을 빠르게 열고 `R`은 어느 화면에서든 source와 runtime 상태를 다시 읽습니다.

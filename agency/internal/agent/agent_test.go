@@ -54,6 +54,58 @@ func TestLoadValidatesRuleSources(t *testing.T) {
 	}
 }
 
+func TestCreateSourceRuleCreatesEditableTemplate(t *testing.T) {
+	source := config.NamedPath{Name: "workspace", Path: t.TempDir()}
+	path, err := agent.CreateSourceRule(source, "code-style.md")
+	if err != nil {
+		t.Fatalf("CreateSourceRule() error = %v", err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "---\ntitle: \ndescription: \n---\n" {
+		t.Fatalf("template = %q", content)
+	}
+}
+
+func TestRenameSourceRuleMovesOnlyCanonicalFile(t *testing.T) {
+	source := config.NamedPath{Name: "workspace", Path: t.TempDir()}
+	oldPath := writeRule(t, source.Path, "old.md", "Old", "Use old", "Body\n")
+	rules, err := agent.LoadRuleSources([]config.NamedPath{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPath, err := agent.RenameSourceRule(rules[0], "new.md")
+	if err != nil {
+		t.Fatalf("RenameSourceRule() error = %v", err)
+	}
+	if newPath != filepath.Join(source.Path, "new.md") {
+		t.Fatalf("new path = %q", newPath)
+	}
+	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
+		t.Fatalf("old path still exists: %v", err)
+	}
+	if _, err := os.Stat(newPath); err != nil {
+		t.Fatalf("new path missing: %v", err)
+	}
+}
+
+func TestDeleteSourceRuleRemovesCanonicalFile(t *testing.T) {
+	source := config.NamedPath{Name: "workspace", Path: t.TempDir()}
+	path := writeRule(t, source.Path, "delete.md", "Delete", "Use delete", "Body\n")
+	rules, err := agent.LoadRuleSources([]config.NamedPath{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.DeleteSourceRule(rules[0]); err != nil {
+		t.Fatalf("DeleteSourceRule() error = %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("source path still exists: %v", err)
+	}
+}
+
 func TestLoadNamespacesMultipleSourcesAndValidatesDuplicateTitlesGlobally(t *testing.T) {
 	root := t.TempDir()
 	workspace := filepath.Join(root, "workspace")
