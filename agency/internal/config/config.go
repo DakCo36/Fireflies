@@ -21,22 +21,22 @@ type NamedPath struct {
 }
 
 type Agent struct {
-	ID              string
-	Name            string
-	SkillPath       string
-	InstructionPath string
+	ID        string
+	Name      string
+	SkillPath string
+	RulePath  string
 }
 
 type Config struct {
-	InstructionSources []NamedPath
-	SkillSources       []NamedPath
-	Agents             []Agent
+	RuleSources  []NamedPath
+	SkillSources []NamedPath
+	Agents       []Agent
 }
 
 type fileConfig struct {
-	Instructions []sourceConfig `yaml:"instructions"`
-	Skills       []sourceConfig `yaml:"skills"`
-	Agents       []string       `yaml:"agents"`
+	Rules  []sourceConfig `yaml:"rules"`
+	Skills []sourceConfig `yaml:"skills"`
+	Agents []string       `yaml:"agents"`
 }
 
 type sourceConfig struct {
@@ -45,36 +45,36 @@ type sourceConfig struct {
 }
 
 type agentDefinition struct {
-	name            string
-	skillPath       string
-	instructionPath string
+	name      string
+	skillPath string
+	rulePath  string
 }
 
 var supportedAgents = map[string]agentDefinition{
 	"claude": {
-		name:            "Claude",
-		skillPath:       ".claude/skills",
-		instructionPath: ".claude/CLAUDE.md",
+		name:      "Claude",
+		skillPath: ".claude/skills",
+		rulePath:  ".claude/CLAUDE.md",
 	},
 	"codex": {
-		name:            "Codex",
-		skillPath:       ".codex/skills",
-		instructionPath: ".codex/AGENTS.md",
+		name:      "Codex",
+		skillPath: ".codex/skills",
+		rulePath:  ".codex/AGENTS.md",
 	},
 	"antigravity": {
-		name:            "Antigravity",
-		skillPath:       ".gemini/config/skills",
-		instructionPath: ".gemini/GEMINI.md",
+		name:      "Antigravity",
+		skillPath: ".gemini/config/skills",
+		rulePath:  ".gemini/GEMINI.md",
 	},
 	"opencode": {
-		name:            "OpenCode",
-		skillPath:       ".config/opencode/skills",
-		instructionPath: ".config/opencode/AGENTS.md",
+		name:      "OpenCode",
+		skillPath: ".config/opencode/skills",
+		rulePath:  ".config/opencode/AGENTS.md",
 	},
 	"pi": {
-		name:            "Pi",
-		skillPath:       ".pi/agent/skills",
-		instructionPath: ".pi/agent/AGENTS.md",
+		name:      "Pi",
+		skillPath: ".pi/agent/skills",
+		rulePath:  ".pi/agent/AGENTS.md",
 	},
 }
 
@@ -114,7 +114,7 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("parse configuration %s: %w", configurationPath, err)
 	}
 
-	instructions, err := resolveSources("instructions", raw.Instructions, home)
+	rules, err := resolveSources("rules", raw.Rules, home)
 	if err != nil {
 		return Config{}, err
 	}
@@ -127,9 +127,9 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 	return Config{
-		InstructionSources: instructions,
-		SkillSources:       skills,
-		Agents:             agents,
+		RuleSources:  rules,
+		SkillSources: skills,
+		Agents:       agents,
 	}, nil
 }
 
@@ -226,10 +226,10 @@ func resolveAgents(raw []string, home string) ([]Agent, error) {
 		}
 		seen[id] = struct{}{}
 		agents = append(agents, Agent{
-			ID:              id,
-			Name:            definition.name,
-			SkillPath:       filepath.Join(home, filepath.FromSlash(definition.skillPath)),
-			InstructionPath: filepath.Join(home, filepath.FromSlash(definition.instructionPath)),
+			ID:        id,
+			Name:      definition.name,
+			SkillPath: filepath.Join(home, filepath.FromSlash(definition.skillPath)),
+			RulePath:  filepath.Join(home, filepath.FromSlash(definition.rulePath)),
 		})
 	}
 	return agents, nil

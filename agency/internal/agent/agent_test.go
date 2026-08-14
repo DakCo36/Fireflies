@@ -11,15 +11,15 @@ import (
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 )
 
-func TestLoadValidatesInstructionSources(t *testing.T) {
+func TestLoadValidatesRuleSources(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(root, "Instructions")
-	writeInstruction(t, source, "valid-name.md", "Git Convention", "Use when committing", "# Overview\n\nCommit carefully.\n")
-	writeInstruction(t, source, "unicode.md", "코드 스타일", "코드를 변경할 때 사용", "본문\n")
-	writeInstruction(t, source, "Git Convention.md", "Invalid Filename", "Use when testing", "Body\n")
-	writeInstruction(t, source, "hash.md", "Hash", "Use # when testing", "Body\n")
-	writeInstruction(t, source, "duplicate-a.md", "Duplicate", "First", "Body\n")
-	writeInstruction(t, source, "duplicate-b.md", "Duplicate", "Second", "Body\n")
+	source := filepath.Join(root, "Rules")
+	writeRule(t, source, "valid-name.md", "Git Convention", "Use when committing", "# Overview\n\nCommit carefully.\n")
+	writeRule(t, source, "unicode.md", "코드 스타일", "코드를 변경할 때 사용", "본문\n")
+	writeRule(t, source, "Git Convention.md", "Invalid Filename", "Use when testing", "Body\n")
+	writeRule(t, source, "hash.md", "Hash", "Use # when testing", "Body\n")
+	writeRule(t, source, "duplicate-a.md", "Duplicate", "First", "Body\n")
+	writeRule(t, source, "duplicate-b.md", "Duplicate", "Second", "Body\n")
 
 	loaded, err := agent.Load(
 		[]config.NamedPath{{Name: "workspace", Path: source}},
@@ -58,8 +58,8 @@ func TestLoadNamespacesMultipleSourcesAndValidatesDuplicateTitlesGlobally(t *tes
 	root := t.TempDir()
 	workspace := filepath.Join(root, "workspace")
 	nightwatch := filepath.Join(root, "nightwatch")
-	writeInstruction(t, workspace, "git.md", "Git Convention", "Use Git", "Body\n")
-	writeInstruction(t, nightwatch, "git.md", "Git Convention", "Use other Git", "Body\n")
+	writeRule(t, workspace, "git.md", "Git Convention", "Use Git", "Body\n")
+	writeRule(t, nightwatch, "git.md", "Git Convention", "Use other Git", "Body\n")
 	runtime := filepath.Join(root, "AGENTS.md")
 
 	loaded, err := agent.Load(
@@ -84,31 +84,31 @@ func TestLoadNamespacesMultipleSourcesAndValidatesDuplicateTitlesGlobally(t *tes
 	}
 }
 
-func TestIndexTargetSyncsSelectedInstructionsInsideManagedBlock(t *testing.T) {
+func TestIndexTargetSyncsSelectedRulesInsideManagedBlock(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(root, "Instructions")
-	writeInstruction(t, source, "z-last.md", "Z Last", "Use last", "Body Z\n")
-	writeInstruction(t, source, "a-first.md", "A First", "Use first", "Body A\n")
+	source := filepath.Join(root, "Rules")
+	writeRule(t, source, "z-last.md", "Z Last", "Use last", "Body Z\n")
+	writeRule(t, source, "a-first.md", "A First", "Use first", "Body A\n")
 	runtime := filepath.Join(root, "AGENTS.md")
 	writeFile(t, runtime, "# Custom\n\nKeep me.\n")
 
 	loaded := load(t, source, runtime)
 	last := summaryByFilename(t, loaded.Items[0].Summaries, "z-last.md")
 	first := summaryByFilename(t, loaded.Items[0].Summaries, "a-first.md")
-	if err := agent.SyncInstruction(loaded.Items[0], last, false); err != nil {
-		t.Fatalf("SyncInstruction(last) error = %v", err)
+	if err := agent.SyncRule(loaded.Items[0], last, false); err != nil {
+		t.Fatalf("SyncRule(last) error = %v", err)
 	}
 	loaded = load(t, source, runtime)
-	if err := agent.SyncInstruction(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, first.Filename), false); err != nil {
-		t.Fatalf("SyncInstruction(first) error = %v", err)
+	if err := agent.SyncRule(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, first.Filename), false); err != nil {
+		t.Fatalf("SyncRule(first) error = %v", err)
 	}
 
 	content := readFile(t, runtime)
 	want := "# Custom\n\nKeep me.\n\n" +
-		"<!-- agency:instructions:start -->\n" +
+		"<!-- agency:rules:start -->\n" +
 		"# A First\n\nUse first\nRead [A First](" + filepath.Join(source, "a-first.md") + ").\n\n" +
 		"# Z Last\n\nUse last\nRead [Z Last](" + filepath.Join(source, "z-last.md") + ").\n" +
-		"<!-- agency:instructions:end -->\n"
+		"<!-- agency:rules:end -->\n"
 	if content != want {
 		t.Fatalf("runtime content:\n%s\nwant:\n%s", content, want)
 	}
@@ -124,27 +124,27 @@ func TestIndexTargetSyncsSelectedInstructionsInsideManagedBlock(t *testing.T) {
 
 func TestIndexTargetStatusIgnoresBodyAndDetectsMetadataChanges(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(root, "Instructions")
-	path := writeInstruction(t, source, "git.md", "Git", "Use when committing", "Original body\n")
+	source := filepath.Join(root, "Rules")
+	path := writeRule(t, source, "git.md", "Git", "Use when committing", "Original body\n")
 	runtime := filepath.Join(root, "AGENTS.md")
 	loaded := load(t, source, runtime)
-	if err := agent.SyncInstruction(loaded.Items[0], loaded.Items[0].Summaries[0], false); err != nil {
+	if err := agent.SyncRule(loaded.Items[0], loaded.Items[0].Summaries[0], false); err != nil {
 		t.Fatal(err)
 	}
 
-	writeInstructionFile(t, path, "Git", "Use when committing", "Changed body\n")
+	writeRuleFile(t, path, "Git", "Use when committing", "Changed body\n")
 	loaded = load(t, source, runtime)
 	if got := loaded.Items[0].Summaries[0].Status; got != agent.Synced {
 		t.Fatalf("body-only status = %q, want Synced", got)
 	}
 
-	writeInstructionFile(t, path, "Git Workflow", "Use before committing", "Changed body\n")
+	writeRuleFile(t, path, "Git Workflow", "Use before committing", "Changed body\n")
 	loaded = load(t, source, runtime)
 	summary := loaded.Items[0].Summaries[0]
 	if summary.Status != agent.Stale {
 		t.Fatalf("metadata status = %q, want Stale", summary.Status)
 	}
-	if err := agent.SyncInstruction(loaded.Items[0], summary, true); err != nil {
+	if err := agent.SyncRule(loaded.Items[0], summary, true); err != nil {
 		t.Fatal(err)
 	}
 	content := readFile(t, runtime)
@@ -160,22 +160,22 @@ func TestIndexTargetStatusIgnoresBodyAndDetectsMetadataChanges(t *testing.T) {
 	}
 }
 
-func TestIndexTargetDeletesOneInstructionAndPreservesOutsideContent(t *testing.T) {
+func TestIndexTargetDeletesOneRuleAndPreservesOutsideContent(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(root, "Instructions")
-	writeInstruction(t, source, "a.md", "A", "Use A", "A body\n")
-	writeInstruction(t, source, "b.md", "B", "Use B", "B body\n")
+	source := filepath.Join(root, "Rules")
+	writeRule(t, source, "a.md", "A", "Use A", "A body\n")
+	writeRule(t, source, "b.md", "B", "Use B", "B body\n")
 	runtime := filepath.Join(root, "AGENTS.md")
 	writeFile(t, runtime, "Before\n")
 	loaded := load(t, source, runtime)
 	for _, filename := range []string{"a.md", "b.md"} {
-		if err := agent.SyncInstruction(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, filename), false); err != nil {
+		if err := agent.SyncRule(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, filename), false); err != nil {
 			t.Fatal(err)
 		}
 		loaded = load(t, source, runtime)
 	}
 
-	if err := agent.DeleteInstruction(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, "a.md")); err != nil {
+	if err := agent.DeleteRule(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, "a.md")); err != nil {
 		t.Fatal(err)
 	}
 	content := readFile(t, runtime)
@@ -183,30 +183,30 @@ func TestIndexTargetDeletesOneInstructionAndPreservesOutsideContent(t *testing.T
 		t.Fatalf("runtime lost retained content:\n%s", content)
 	}
 	if strings.Contains(content, "# A\n") {
-		t.Fatalf("runtime retained deleted instruction:\n%s", content)
+		t.Fatalf("runtime retained deleted rule:\n%s", content)
 	}
 }
 
 func TestIndexTargetPreservesInvalidAndOrphanEntriesWhenSyncingAnother(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(root, "Instructions")
-	invalidPath := writeInstruction(t, source, "invalid-later.md", "Invalid Later", "Use before invalid", "Body\n")
-	orphanPath := writeInstruction(t, source, "orphan-later.md", "Orphan Later", "Use before orphan", "Body\n")
-	writeInstruction(t, source, "new.md", "New", "Use new", "Body\n")
+	source := filepath.Join(root, "Rules")
+	invalidPath := writeRule(t, source, "invalid-later.md", "Invalid Later", "Use before invalid", "Body\n")
+	orphanPath := writeRule(t, source, "orphan-later.md", "Orphan Later", "Use before orphan", "Body\n")
+	writeRule(t, source, "new.md", "New", "Use new", "Body\n")
 	runtime := filepath.Join(root, "AGENTS.md")
 	loaded := load(t, source, runtime)
 	for _, filename := range []string{"invalid-later.md", "orphan-later.md"} {
-		if err := agent.SyncInstruction(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, filename), false); err != nil {
+		if err := agent.SyncRule(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, filename), false); err != nil {
 			t.Fatal(err)
 		}
 		loaded = load(t, source, runtime)
 	}
-	writeInstructionFile(t, invalidPath, "Invalid Later", "Use # invalid", "Body\n")
+	writeRuleFile(t, invalidPath, "Invalid Later", "Use # invalid", "Body\n")
 	if err := os.Remove(orphanPath); err != nil {
 		t.Fatal(err)
 	}
 	loaded = load(t, source, runtime)
-	if err := agent.SyncInstruction(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, "new.md"), false); err != nil {
+	if err := agent.SyncRule(loaded.Items[0], summaryByFilename(t, loaded.Items[0].Summaries, "new.md"), false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -220,17 +220,17 @@ func TestIndexTargetPreservesInvalidAndOrphanEntriesWhenSyncingAnother(t *testin
 
 func TestDeleteCustomSectionOutsideManagedBlockPreservesManagedEntryWithSameTitle(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(root, "Instructions")
-	writeInstruction(t, source, "git.md", "Git", "Use Git", "Body\n")
+	source := filepath.Join(root, "Rules")
+	writeRule(t, source, "git.md", "Git", "Use Git", "Body\n")
 	runtime := filepath.Join(root, "AGENTS.md")
 	loaded := load(t, source, runtime)
-	if err := agent.SyncInstruction(loaded.Items[0], loaded.Items[0].Summaries[0], false); err != nil {
+	if err := agent.SyncRule(loaded.Items[0], loaded.Items[0].Summaries[0], false); err != nil {
 		t.Fatal(err)
 	}
 	managed := readFile(t, runtime)
 	writeFile(t, runtime, "# Git\n\nManual custom content.\n\n"+managed)
 	loaded = load(t, source, runtime)
-	var custom agent.InstructionSummary
+	var custom agent.RuleSummary
 	for _, summary := range loaded.Items[0].Summaries {
 		if summary.Registration == agent.Custom && summary.SourcePath == "" {
 			custom = summary
@@ -240,7 +240,7 @@ func TestDeleteCustomSectionOutsideManagedBlockPreservesManagedEntryWithSameTitl
 	if custom.Heading == "" {
 		t.Fatalf("custom summary not found: %#v", loaded.Items[0].Summaries)
 	}
-	if err := agent.DeleteInstruction(loaded.Items[0], custom); err != nil {
+	if err := agent.DeleteRule(loaded.Items[0], custom); err != nil {
 		t.Fatal(err)
 	}
 
@@ -248,22 +248,22 @@ func TestDeleteCustomSectionOutsideManagedBlockPreservesManagedEntryWithSameTitl
 	if strings.Contains(content, "Manual custom content") {
 		t.Fatalf("runtime retained custom section:\n%s", content)
 	}
-	for _, retained := range []string{"<!-- agency:instructions:start -->", "Read [Git]("} {
+	for _, retained := range []string{"<!-- agency:rules:start -->", "Read [Git]("} {
 		if !strings.Contains(content, retained) {
 			t.Fatalf("runtime lost managed content %q:\n%s", retained, content)
 		}
 	}
 }
 
-func TestSyncRejectsInvalidInstruction(t *testing.T) {
+func TestSyncRejectsInvalidRule(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(root, "Instructions")
-	writeInstruction(t, source, "invalid name.md", "Invalid", "Use invalid", "Body\n")
+	source := filepath.Join(root, "Rules")
+	writeRule(t, source, "invalid name.md", "Invalid", "Use invalid", "Body\n")
 	loaded := load(t, source, filepath.Join(root, "AGENTS.md"))
 
-	err := agent.SyncInstruction(loaded.Items[0], loaded.Items[0].Summaries[0], false)
-	if err == nil || !strings.Contains(err.Error(), "invalid instruction") {
-		t.Fatalf("SyncInstruction() error = %v", err)
+	err := agent.SyncRule(loaded.Items[0], loaded.Items[0].Summaries[0], false)
+	if err == nil || !strings.Contains(err.Error(), "invalid rule") {
+		t.Fatalf("SyncRule() error = %v", err)
 	}
 }
 
@@ -286,7 +286,7 @@ func TestLoadReportsFrontmatterValidationErrors(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
-			source := filepath.Join(root, "Instructions")
+			source := filepath.Join(root, "Rules")
 			writeFile(t, filepath.Join(source, "test.md"), test.content)
 			loaded := load(t, source, filepath.Join(root, "AGENTS.md"))
 			summary := loaded.Items[0].Summaries[0]
@@ -299,7 +299,7 @@ func TestLoadReportsFrontmatterValidationErrors(t *testing.T) {
 
 func TestLoadRejectsNonDirectorySource(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(root, "Instructions")
+	source := filepath.Join(root, "Rules")
 	writeFile(t, source, "not a directory")
 
 	_, err := agent.Load([]config.NamedPath{{Name: "source", Path: source}}, nil)
@@ -314,16 +314,16 @@ func TestLoadRejectsMalformedManagedIndex(t *testing.T) {
 		content string
 		want    string
 	}{
-		{name: "missing end", content: "<!-- agency:instructions:start -->\n", want: "markers must appear exactly once"},
-		{name: "duplicate start", content: "<!-- agency:instructions:start -->\n<!-- agency:instructions:start -->\n<!-- agency:instructions:end -->", want: "markers must appear exactly once"},
-		{name: "out of order", content: "<!-- agency:instructions:end -->\n<!-- agency:instructions:start -->", want: "markers are out of order"},
-		{name: "invalid Read link", content: "<!-- agency:instructions:start -->\n# Git\n\nNo link\n<!-- agency:instructions:end -->", want: "invalid Read link"},
+		{name: "missing end", content: "<!-- agency:rules:start -->\n", want: "markers must appear exactly once"},
+		{name: "duplicate start", content: "<!-- agency:rules:start -->\n<!-- agency:rules:start -->\n<!-- agency:rules:end -->", want: "markers must appear exactly once"},
+		{name: "out of order", content: "<!-- agency:rules:end -->\n<!-- agency:rules:start -->", want: "markers are out of order"},
+		{name: "invalid Read link", content: "<!-- agency:rules:start -->\n# Git\n\nNo link\n<!-- agency:rules:end -->", want: "invalid Read link"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
-			source := filepath.Join(root, "Instructions")
-			writeInstruction(t, source, "git.md", "Git", "Use Git", "Body\n")
+			source := filepath.Join(root, "Rules")
+			writeRule(t, source, "git.md", "Git", "Use Git", "Body\n")
 			runtime := filepath.Join(root, "AGENTS.md")
 			writeFile(t, runtime, test.content)
 
@@ -340,17 +340,17 @@ func TestLoadRejectsMalformedManagedIndex(t *testing.T) {
 
 func TestSyncRejectsDuplicateCopy(t *testing.T) {
 	root := t.TempDir()
-	source := filepath.Join(root, "Instructions")
-	writeInstruction(t, source, "git.md", "Git", "Use Git", "Body\n")
+	source := filepath.Join(root, "Rules")
+	writeRule(t, source, "git.md", "Git", "Use Git", "Body\n")
 	runtime := filepath.Join(root, "AGENTS.md")
 	loaded := load(t, source, runtime)
-	if err := agent.SyncInstruction(loaded.Items[0], loaded.Items[0].Summaries[0], false); err != nil {
+	if err := agent.SyncRule(loaded.Items[0], loaded.Items[0].Summaries[0], false); err != nil {
 		t.Fatal(err)
 	}
 	loaded = load(t, source, runtime)
 	summary := loaded.Items[0].Summaries[0]
-	if err := agent.SyncInstruction(loaded.Items[0], summary, false); err == nil || !strings.Contains(err.Error(), "already registered") {
-		t.Fatalf("duplicate SyncInstruction() error = %v", err)
+	if err := agent.SyncRule(loaded.Items[0], summary, false); err == nil || !strings.Contains(err.Error(), "already registered") {
+		t.Fatalf("duplicate SyncRule() error = %v", err)
 	}
 }
 
@@ -366,17 +366,17 @@ func load(t *testing.T, source, runtime string) agent.Collection {
 	return loaded
 }
 
-func writeInstruction(t *testing.T, directory, filename, title, description, body string) string {
+func writeRule(t *testing.T, directory, filename, title, description, body string) string {
 	t.Helper()
 	if err := os.MkdirAll(directory, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(directory, filename)
-	writeInstructionFile(t, path, title, description, body)
+	writeRuleFile(t, path, title, description, body)
 	return path
 }
 
-func writeInstructionFile(t *testing.T, path, title, description, body string) {
+func writeRuleFile(t *testing.T, path, title, description, body string) {
 	t.Helper()
 	content := "---\ntitle: " + title + "\ndescription: " + description + "\n---\n\n" + body
 	writeFile(t, path, content)
@@ -401,7 +401,7 @@ func readFile(t *testing.T, path string) string {
 	return string(content)
 }
 
-func headings(summaries []agent.InstructionSummary) []string {
+func headings(summaries []agent.RuleSummary) []string {
 	values := make([]string, len(summaries))
 	for index, summary := range summaries {
 		values[index] = summary.Heading
@@ -409,7 +409,7 @@ func headings(summaries []agent.InstructionSummary) []string {
 	return values
 }
 
-func summaryByFilename(t *testing.T, summaries []agent.InstructionSummary, filename string) agent.InstructionSummary {
+func summaryByFilename(t *testing.T, summaries []agent.RuleSummary, filename string) agent.RuleSummary {
 	t.Helper()
 	for _, summary := range summaries {
 		if summary.Filename == filename {
@@ -417,10 +417,10 @@ func summaryByFilename(t *testing.T, summaries []agent.InstructionSummary, filen
 		}
 	}
 	t.Fatalf("summary %s not found", filename)
-	return agent.InstructionSummary{}
+	return agent.RuleSummary{}
 }
 
-func errorsFor(summaries []agent.InstructionSummary, filename string) string {
+func errorsFor(summaries []agent.RuleSummary, filename string) string {
 	for _, summary := range summaries {
 		if summary.Filename == filename {
 			return strings.Join(summary.ValidationErrors, "; ")

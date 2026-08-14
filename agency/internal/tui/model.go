@@ -21,26 +21,26 @@ import (
 )
 
 const (
-	appVersion                 = "0.0.1"
-	appLabel                   = "Agency (" + appVersion + ")"
-	headerMinimumGap           = 2
-	defaultWidth               = 80
-	defaultHeight              = 24
-	instructionFound           = "✓"
-	instructionAbsent          = "✗"
-	instructionColumnTitle     = "Instruction"
-	instructionNamespace       = "::"
-	instructionTruncationTail  = "..."
-	instructionTextPadding     = 2
-	instructionMinimumWidth    = len(instructionColumnTitle) + instructionTextPadding
-	instructionTruncatedWidth  = len(instructionTruncationTail) + instructionTextPadding
-	instructionTableOverhead   = 6
-	instructionStatusWidth     = 10
-	deleteInstructionAction    = "delete instruction"
-	overwriteInstructionAction = "overwrite instruction"
-	markdownLexer              = "markdown"
-	syntaxHighlightFormatter   = "terminal256"
-	syntaxHighlightTheme       = "dracula"
+	appVersion               = "0.0.1"
+	appLabel                 = "Agency (" + appVersion + ")"
+	headerMinimumGap         = 2
+	defaultWidth             = 80
+	defaultHeight            = 24
+	ruleFound                = "✓"
+	ruleAbsent               = "✗"
+	ruleColumnTitle          = "Rule"
+	ruleNamespace            = "::"
+	ruleTruncationTail       = "..."
+	ruleTextPadding          = 2
+	ruleMinimumWidth         = len(ruleColumnTitle) + ruleTextPadding
+	ruleTruncatedWidth       = len(ruleTruncationTail) + ruleTextPadding
+	ruleTableOverhead        = 6
+	ruleStatusWidth          = 10
+	deleteRuleAction         = "delete rule"
+	overwriteRuleAction      = "overwrite rule"
+	markdownLexer            = "markdown"
+	syntaxHighlightFormatter = "terminal256"
+	syntaxHighlightTheme     = "dracula"
 )
 
 type primaryTab int
@@ -53,7 +53,7 @@ const (
 type detailTab int
 
 const (
-	instructionsTab detailTab = iota
+	rulesTab detailTab = iota
 	usageTab
 )
 
@@ -68,7 +68,7 @@ type Model struct {
 	detailOpen     bool
 	detailTab      detailTab
 	agentRow       int
-	instructionRow int
+	ruleRow        int
 	skillRow       int
 	skillColumn    int
 	confirmQuit    bool
@@ -173,10 +173,10 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if model.activeTab == agentTab && !model.detailOpen && model.selectedAgentExists() {
 				model.detailOpen = true
-				model.detailTab = instructionsTab
-				model.instructionRow = 0
-			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == instructionsTab {
-				model.openSelectedInstruction()
+				model.detailTab = rulesTab
+				model.ruleRow = 0
+			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == rulesTab {
+				model.openSelectedRule()
 			} else if model.activeTab == skillsTab {
 				model.openSkillsAction()
 			}
@@ -261,15 +261,15 @@ func (model *Model) renderHeader() string {
 		if selected := model.selectedAgent(); selected != nil {
 			name = selected.Name
 		}
-		instructionsStyle := inactiveStyle
+		rulesStyle := inactiveStyle
 		usageStyle := inactiveStyle
-		if model.detailTab == instructionsTab {
-			instructionsStyle = activeStyle
+		if model.detailTab == rulesTab {
+			rulesStyle = activeStyle
 		} else {
 			usageStyle = activeStyle
 		}
 		tabs = inactiveStyle.Bold(true).Render(" "+name+" ") +
-			instructionsStyle.Render(" Instructions ") +
+			rulesStyle.Render(" Rules ") +
 			usageStyle.Render(" Usage ")
 	} else {
 		agentStyle := inactiveStyle
@@ -311,17 +311,17 @@ func (model *Model) renderAgent() string {
 	}
 	columns := []table.Column{
 		{Title: "Agent", Width: 12},
-		{Title: "Instruction Path", Width: 32},
-		{Title: "Sections", Width: 10},
+		{Title: "Rule Path", Width: 32},
+		{Title: "Rules", Width: 10},
 		{Title: "Status", Width: 14},
 	}
 	rows := make([]table.Row, 0, len(model.agency.Agents.Items))
 	for _, agent := range model.agency.Agents.Items {
 		sectionCount := ""
 		status := ""
-		instructionIndicator := instructionAbsent
-		if agent.Instruction.Exists {
-			instructionIndicator = instructionFound
+		ruleIndicator := ruleAbsent
+		if agent.Rule.Exists {
+			ruleIndicator = ruleFound
 			sectionCount = fmt.Sprint(agent.SectionCount)
 			status = "-"
 			if agent.StaleSectionCount > 0 {
@@ -330,7 +330,7 @@ func (model *Model) renderAgent() string {
 		}
 		rows = append(rows, table.Row{
 			agent.Name,
-			instructionIndicator + " " + displayPath(agent.Instruction.Path),
+			ruleIndicator + " " + displayPath(agent.Rule.Path),
 			sectionCount,
 			status,
 		})
@@ -347,20 +347,20 @@ func (model *Model) renderAgentDetail() string {
 		return bordered("", "Usage data is not available yet.", model.width)
 	}
 	columns := []table.Column{
-		{Title: instructionColumnTitle, Width: instructionColumnWidth(selected.Summaries, model.width)},
-		{Title: "Status", Width: instructionStatusWidth},
+		{Title: ruleColumnTitle, Width: ruleColumnWidth(selected.Summaries, model.width)},
+		{Title: "Status", Width: ruleStatusWidth},
 	}
-	instructionWidth := columns[0].Width
+	ruleWidth := columns[0].Width
 	rows := make([]table.Row, 0, len(selected.Summaries))
-	for _, instruction := range selected.Summaries {
-		name := instructionDisplayName(instruction)
+	for _, rule := range selected.Summaries {
+		name := ruleDisplayName(rule)
 		heading := ansi.Truncate(
 			name,
-			max(len(instructionTruncationTail), instructionWidth-instructionTextPadding),
-			instructionTruncationTail,
+			max(len(ruleTruncationTail), ruleWidth-ruleTextPadding),
+			ruleTruncationTail,
 		)
-		status := displayInstructionStatus(instruction)
-		if instruction.Status == agent.Invalid {
+		status := displayRuleStatus(rule)
+		if rule.Status == agent.Invalid {
 			invalidStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
 			heading = invalidStyle.Render(heading)
 			status = invalidStyle.Render(status)
@@ -370,37 +370,37 @@ func (model *Model) renderAgentDetail() string {
 			status,
 		})
 	}
-	return renderTable("", columns, rows, model.instructionRow, model.width, model.height-2)
+	return renderTable("", columns, rows, model.ruleRow, model.width, model.height-2)
 }
 
-func displayInstructionStatus(instruction agent.InstructionSummary) string {
-	if instruction.Status == agent.Invalid {
+func displayRuleStatus(rule agent.RuleSummary) string {
+	if rule.Status == agent.Invalid {
 		return string(agent.Invalid)
 	}
-	switch instruction.Registration {
+	switch rule.Registration {
 	case agent.Available:
 		return "Missing"
 	case agent.Custom:
 		return "Custom"
 	default:
-		return string(instruction.Status)
+		return string(rule.Status)
 	}
 }
 
-func instructionColumnWidth(instructions []agent.InstructionSummary, terminalWidth int) int {
-	width := instructionMinimumWidth
-	for _, instruction := range instructions {
-		width = max(width, lipgloss.Width(instructionDisplayName(instruction))+instructionTextPadding)
+func ruleColumnWidth(rules []agent.RuleSummary, terminalWidth int) int {
+	width := ruleMinimumWidth
+	for _, rule := range rules {
+		width = max(width, lipgloss.Width(ruleDisplayName(rule))+ruleTextPadding)
 	}
-	available := max(instructionTruncatedWidth, terminalWidth-instructionStatusWidth-instructionTableOverhead)
+	available := max(ruleTruncatedWidth, terminalWidth-ruleStatusWidth-ruleTableOverhead)
 	return min(width, available)
 }
 
-func instructionDisplayName(instruction agent.InstructionSummary) string {
-	if instruction.SourceName == "" {
-		return instruction.Heading
+func ruleDisplayName(rule agent.RuleSummary) string {
+	if rule.SourceName == "" {
+		return rule.Heading
 	}
-	return instruction.SourceName + instructionNamespace + instruction.Heading
+	return rule.SourceName + ruleNamespace + rule.Heading
 }
 
 func (model *Model) renderSkills() string {
@@ -596,8 +596,8 @@ func (model *Model) handleActionKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd
 }
 
 func (model *Model) executeAction(choice string) {
-	if model.activeTab == agentTab && model.detailOpen && model.detailTab == instructionsTab {
-		model.executeInstructionAction(choice)
+	if model.activeTab == agentTab && model.detailOpen && model.detailTab == rulesTab {
+		model.executeRuleAction(choice)
 		return
 	}
 	switch choice {
@@ -632,51 +632,51 @@ func (model *Model) executeAction(choice string) {
 	}
 }
 
-func (model *Model) executeInstructionAction(choice string) {
+func (model *Model) executeRuleAction(choice string) {
 	selected := model.selectedAgent()
-	instruction := model.selectedInstruction()
-	if selected == nil || instruction == nil {
+	rule := model.selectedRule()
+	if selected == nil || rule == nil {
 		return
 	}
 	switch choice {
 	case "copy":
-		if agent.SyncInstruction(*selected, *instruction, false) == nil {
+		if agent.SyncRule(*selected, *rule, false) == nil {
 			_ = model.agency.Reload()
 			model.clampSelections()
 		}
 	case "overwrite":
-		model.confirmAction = overwriteInstructionAction
-		model.confirmMessage = "Overwrite " + instruction.Heading + " in Agent?"
+		model.confirmAction = overwriteRuleAction
+		model.confirmMessage = "Overwrite " + rule.Heading + " in Agent?"
 	case "delete from agent":
-		if instruction.Registration != agent.Registered && instruction.Registration != agent.Custom {
+		if rule.Registration != agent.Registered && rule.Registration != agent.Custom {
 			return
 		}
-		model.confirmAction = deleteInstructionAction
-		model.confirmMessage = "Delete " + instruction.Heading + " from Agent?"
+		model.confirmAction = deleteRuleAction
+		model.confirmMessage = "Delete " + rule.Heading + " from Agent?"
 	case "view source":
-		model.openSyntaxHighlightedPager(instruction.SourceContent, instruction.Heading+" · Home")
+		model.openSyntaxHighlightedPager(rule.SourceContent, rule.Heading+" · Home")
 	case "view agent":
-		model.openSelectedAgentInstruction()
+		model.openSelectedAgentRule()
 	case "diff":
-		model.openContentPager(renderUnifiedInstructionDiff(*instruction), instruction.Heading+" · "+displayInstructionStatus(*instruction))
+		model.openContentPager(renderUnifiedRuleDiff(*rule), rule.Heading+" · "+displayRuleStatus(*rule))
 	}
 }
 
 func (model *Model) executeConfirmedAction(action string) {
 	switch action {
-	case deleteInstructionAction:
+	case deleteRuleAction:
 		selected := model.selectedAgent()
-		instruction := model.selectedInstruction()
-		if selected != nil && instruction != nil {
-			if agent.DeleteInstruction(*selected, *instruction) == nil {
+		rule := model.selectedRule()
+		if selected != nil && rule != nil {
+			if agent.DeleteRule(*selected, *rule) == nil {
 				_ = model.agency.Reload()
 			}
 		}
-	case overwriteInstructionAction:
+	case overwriteRuleAction:
 		selected := model.selectedAgent()
-		instruction := model.selectedInstruction()
-		if selected != nil && instruction != nil {
-			if agent.SyncInstruction(*selected, *instruction, true) == nil {
+		rule := model.selectedRule()
+		if selected != nil && rule != nil {
+			if agent.SyncRule(*selected, *rule, true) == nil {
 				_ = model.agency.Reload()
 			}
 		}
@@ -691,7 +691,7 @@ func (model *Model) executeConfirmedAction(action string) {
 func (model *Model) openSelectedContent() {
 	if model.activeTab == agentTab {
 		if selected := model.selectedAgent(); selected != nil {
-			model.openPager(selected.Instruction.Path, selected.Name)
+			model.openPager(selected.Rule.Path, selected.Name)
 		}
 		return
 	}
@@ -757,25 +757,25 @@ func (model *Model) openSyntaxHighlightedPager(content, title string) {
 	model.openContentPager(content, title)
 }
 
-func (model *Model) openSelectedInstruction() {
-	instruction := model.selectedInstruction()
-	if instruction == nil {
+func (model *Model) openSelectedRule() {
+	rule := model.selectedRule()
+	if rule == nil {
 		return
 	}
 	model.actionOpen = true
-	model.actionTitle = instruction.Heading + " · " + displayInstructionStatus(*instruction)
+	model.actionTitle = rule.Heading + " · " + displayRuleStatus(*rule)
 	model.actionIndex = 0
-	if instruction.Status == agent.Invalid {
+	if rule.Status == agent.Invalid {
 		model.actionChoices = []string{"view source", "cancel"}
 		return
 	}
-	switch instruction.Registration {
+	switch rule.Registration {
 	case agent.Available:
 		model.actionChoices = []string{"copy", "view source", "cancel"}
 	case agent.Custom:
 		model.actionChoices = []string{"view agent", "delete from agent", "cancel"}
 	case agent.Registered:
-		if instruction.Status == agent.Stale {
+		if rule.Status == agent.Stale {
 			model.actionChoices = []string{"overwrite", "diff", "view source", "view agent", "delete from agent", "cancel"}
 		} else {
 			model.actionChoices = []string{"view source", "view agent", "delete from agent", "cancel"}
@@ -785,28 +785,28 @@ func (model *Model) openSelectedInstruction() {
 	}
 }
 
-func (model *Model) selectedInstruction() *agent.InstructionSummary {
+func (model *Model) selectedRule() *agent.RuleSummary {
 	selected := model.selectedAgent()
-	if selected == nil || model.instructionRow < 0 || model.instructionRow >= len(selected.Summaries) {
+	if selected == nil || model.ruleRow < 0 || model.ruleRow >= len(selected.Summaries) {
 		return nil
 	}
-	return &selected.Summaries[model.instructionRow]
+	return &selected.Summaries[model.ruleRow]
 }
 
-func (model *Model) openSelectedAgentInstruction() {
-	instruction := model.selectedInstruction()
-	if instruction == nil || (instruction.Registration != agent.Custom && instruction.Registration != agent.Registered) {
+func (model *Model) openSelectedAgentRule() {
+	rule := model.selectedRule()
+	if rule == nil || (rule.Registration != agent.Custom && rule.Registration != agent.Registered) {
 		return
 	}
-	model.openSyntaxHighlightedPager(instruction.RuntimeContent, instruction.Heading+" · "+displayInstructionStatus(*instruction))
+	model.openSyntaxHighlightedPager(rule.RuntimeContent, rule.Heading+" · "+displayRuleStatus(*rule))
 }
 
-func renderUnifiedInstructionDiff(instruction agent.InstructionSummary) string {
-	homeContent := instruction.ExpectedContent
+func renderUnifiedRuleDiff(rule agent.RuleSummary) string {
+	homeContent := rule.ExpectedContent
 	if homeContent == "" {
-		homeContent = instruction.SourceContent
+		homeContent = rule.SourceContent
 	}
-	agentLines := strings.Split(instruction.RuntimeContent, "\n")
+	agentLines := strings.Split(rule.RuntimeContent, "\n")
 	homeLines := strings.Split(homeContent, "\n")
 	deleted := lipgloss.NewStyle().Foreground(lipgloss.Red)
 	inserted := lipgloss.NewStyle().Foreground(lipgloss.Green)
@@ -906,10 +906,10 @@ func diffCell(number int, content string, width int) string {
 
 func (model *Model) moveDown() {
 	if model.activeTab == agentTab {
-		if model.detailOpen && model.detailTab == instructionsTab {
+		if model.detailOpen && model.detailTab == rulesTab {
 			selected := model.selectedAgent()
 			if selected != nil {
-				model.instructionRow = nextIndex(model.instructionRow, len(selected.Summaries))
+				model.ruleRow = nextIndex(model.ruleRow, len(selected.Summaries))
 			}
 		} else if !model.detailOpen {
 			model.agentRow = nextIndex(model.agentRow, len(model.agency.Agents.Items))
@@ -924,8 +924,8 @@ func (model *Model) moveDown() {
 
 func (model *Model) moveUp() {
 	if model.activeTab == agentTab {
-		if model.detailOpen && model.detailTab == instructionsTab {
-			model.instructionRow = max(0, model.instructionRow-1)
+		if model.detailOpen && model.detailTab == rulesTab {
+			model.ruleRow = max(0, model.ruleRow-1)
 		} else if !model.detailOpen {
 			model.agentRow = max(0, model.agentRow-1)
 		}
@@ -953,7 +953,7 @@ func (model *Model) moveLeft() {
 func (model *Model) clampSelections() {
 	model.agentRow = clampIndex(model.agentRow, len(model.agency.Agents.Items))
 	if selected := model.selectedAgent(); selected != nil {
-		model.instructionRow = clampIndex(model.instructionRow, len(selected.Summaries))
+		model.ruleRow = clampIndex(model.ruleRow, len(selected.Summaries))
 	}
 	if headers, rows, err := model.agency.Skills.Rows(); err == nil {
 		model.skillRow = clampIndex(model.skillRow, len(rows))

@@ -109,7 +109,7 @@ func writeCLIConfig(t *testing.T, path string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("instructions: []\nskills: []\nagents: [codex]\n"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte("rules: []\nskills: []\nagents: [codex]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }

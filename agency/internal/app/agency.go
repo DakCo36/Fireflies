@@ -13,8 +13,8 @@ type Agency struct {
 }
 
 func Load(configuration config.Config) (*Agency, error) {
-	instructionTargets, skillTargets := targets(configuration.Agents)
-	agents, err := agent.Load(configuration.InstructionSources, instructionTargets)
+	ruleTargets, skillTargets := targets(configuration.Agents)
+	agents, err := agent.Load(configuration.RuleSources, ruleTargets)
 	if err != nil {
 		return nil, err
 	}
@@ -26,8 +26,8 @@ func Load(configuration config.Config) (*Agency, error) {
 }
 
 func (agency *Agency) Reload() error {
-	instructionTargets, _ := targets(agency.Config.Agents)
-	agents, err := agent.Load(agency.Config.InstructionSources, instructionTargets)
+	ruleTargets, _ := targets(agency.Config.Agents)
+	agents, err := agent.Load(agency.Config.RuleSources, ruleTargets)
 	if err != nil {
 		return err
 	}
@@ -36,11 +36,11 @@ func (agency *Agency) Reload() error {
 }
 
 func targets(agents []config.Agent) ([]config.NamedPath, []config.NamedPath) {
-	instructions := make([]config.NamedPath, 0, len(agents))
+	rules := make([]config.NamedPath, 0, len(agents))
 	skills := make([]config.NamedPath, 0, len(agents))
 	for _, configured := range agents {
-		instructions = append(instructions, config.NamedPath{Name: configured.Name, Path: configured.InstructionPath})
+		rules = append(rules, config.NamedPath{Name: configured.Name, Path: configured.RulePath})
 		skills = append(skills, config.NamedPath{Name: configured.Name, Path: configured.SkillPath})
 	}
-	return instructions, skills
+	return rules, skills
 }

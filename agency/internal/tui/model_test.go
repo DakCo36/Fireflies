@@ -16,7 +16,7 @@ import (
 func TestModelShowsConfiguredAgentsWithoutInstallationDetection(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	view := model.View().Content
-	for _, value := range []string{"Agency (0.0.1)", "Agent", "Skills", "Instruction Path", "Sections", "Codex"} {
+	for _, value := range []string{"Agency (0.0.1)", "Agent", "Skills", "Rule Path", "Rules", "Codex"} {
 		if !strings.Contains(view, value) {
 			t.Fatalf("Agent view missing %q:\n%s", value, view)
 		}
@@ -34,25 +34,25 @@ func TestModelShowsSingleNamespacedSkillsTable(t *testing.T) {
 	}
 }
 
-func TestModelShowsNamespacedInstructionAndCopiesIt(t *testing.T) {
+func TestModelShowsNamespacedRuleAndCopiesIt(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "workspace::Language") {
-		t.Fatalf("instruction namespace missing:\n%s", model.View().Content)
+		t.Fatalf("rule namespace missing:\n%s", model.View().Content)
 	}
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "copy") {
-		t.Fatalf("instruction action missing copy:\n%s", model.View().Content)
+		t.Fatalf("rule action missing copy:\n%s", model.View().Content)
 	}
 	model = update(model, key(tea.KeyEnter))
-	content, err := os.ReadFile(agency.Config.Agents[0].InstructionPath)
+	content, err := os.ReadFile(agency.Config.Agents[0].RulePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, value := range []string{"<!-- agency:instructions:start -->", "# Language", "Read [Language]("} {
+	for _, value := range []string{"<!-- agency:rules:start -->", "# Language", "Read [Language]("} {
 		if !strings.Contains(string(content), value) {
-			t.Fatalf("runtime instruction missing %q:\n%s", value, content)
+			t.Fatalf("runtime rule missing %q:\n%s", value, content)
 		}
 	}
 }
@@ -170,13 +170,13 @@ func TestModelViewsDiffsAndDeletesSkill(t *testing.T) {
 	}
 }
 
-func TestModelDiffsViewsAndDeletesManagedInstruction(t *testing.T) {
+func TestModelDiffsViewsAndDeletesManagedRule(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyEnter))
-	sourcePath := filepath.Join(agency.Config.InstructionSources[0].Path, "language.md")
+	sourcePath := filepath.Join(agency.Config.RuleSources[0].Path, "language.md")
 	content := "---\ntitle: Language\ndescription: Use when choosing response language\n---\n\nKorean\n"
 	if err := os.WriteFile(sourcePath, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
@@ -197,7 +197,7 @@ func TestModelDiffsViewsAndDeletesManagedInstruction(t *testing.T) {
 		"+Use when choosing response language",
 	} {
 		if !strings.Contains(diff, expected) {
-			t.Fatalf("instruction diff missing %q:\n%s", expected, diff)
+			t.Fatalf("rule diff missing %q:\n%s", expected, diff)
 		}
 	}
 	model = update(model, key('q'))
@@ -207,7 +207,7 @@ func TestModelDiffsViewsAndDeletesManagedInstruction(t *testing.T) {
 	}
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "Use before choosing response language") {
-		t.Fatalf("runtime instruction pager missing:\n%s", model.View().Content)
+		t.Fatalf("runtime rule pager missing:\n%s", model.View().Content)
 	}
 	model = update(model, key('q'))
 	model = update(model, key(tea.KeyEnter))
@@ -216,15 +216,15 @@ func TestModelDiffsViewsAndDeletesManagedInstruction(t *testing.T) {
 	}
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "Delete Language") {
-		t.Fatalf("instruction delete confirmation missing:\n%s", model.View().Content)
+		t.Fatalf("rule delete confirmation missing:\n%s", model.View().Content)
 	}
 	model = update(model, key('y'))
-	runtimeContent, err := os.ReadFile(agency.Config.Agents[0].InstructionPath)
+	runtimeContent, err := os.ReadFile(agency.Config.Agents[0].RulePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(runtimeContent), "# Language") {
-		t.Fatalf("managed instruction still exists:\n%s", runtimeContent)
+		t.Fatalf("managed rule still exists:\n%s", runtimeContent)
 	}
 }
 
@@ -239,7 +239,7 @@ func TestModelNavigationReloadAndCancel(t *testing.T) {
 	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyEscape))
-	if !strings.Contains(model.View().Content, "Instruction Path") {
+	if !strings.Contains(model.View().Content, "Rule Path") {
 		t.Fatalf("navigation did not return to Agent view:\n%s", model.View().Content)
 	}
 }
@@ -256,16 +256,16 @@ func TestModelRefreshesEveryPageWithR(t *testing.T) {
 			name:     "Agent",
 			openPage: func(model *tui.Model) *tui.Model { return model },
 			addSource: func(t *testing.T, agency *app.Agency) {
-				writeNamedInstruction(t, filepath.Join(agency.Config.InstructionSources[0].Path, "testing.md"), "Testing")
+				writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
 			},
 			showData: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyEnter)) },
 			want:     "workspace::Testing",
 		},
 		{
-			name:     "Instructions",
+			name:     "Rules",
 			openPage: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyEnter)) },
 			addSource: func(t *testing.T, agency *app.Agency) {
-				writeNamedInstruction(t, filepath.Join(agency.Config.InstructionSources[0].Path, "testing.md"), "Testing")
+				writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
 			},
 			showData: func(model *tui.Model) *tui.Model { return model },
 			want:     "workspace::Testing",
@@ -277,7 +277,7 @@ func TestModelRefreshesEveryPageWithR(t *testing.T) {
 				return update(model, key(tea.KeyTab))
 			},
 			addSource: func(t *testing.T, agency *app.Agency) {
-				writeNamedInstruction(t, filepath.Join(agency.Config.InstructionSources[0].Path, "testing.md"), "Testing")
+				writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
 			},
 			showData: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyTab)) },
 			want:     "workspace::Testing",
@@ -364,21 +364,21 @@ func key(code rune) tea.KeyPressMsg {
 func testAgency(t *testing.T) *app.Agency {
 	t.Helper()
 	root := t.TempDir()
-	instructions := filepath.Join(root, "Instructions")
+	rules := filepath.Join(root, "Rules")
 	skills := filepath.Join(root, "Skills")
-	if err := os.MkdirAll(instructions, 0o755); err != nil {
+	if err := os.MkdirAll(rules, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeInstruction(t, filepath.Join(instructions, "language.md"))
+	writeRule(t, filepath.Join(rules, "language.md"))
 	writeSkill(t, filepath.Join(skills, "example"), "example", "source")
 	loaded, err := app.Load(config.Config{
-		InstructionSources: []config.NamedPath{{Name: "workspace", Path: instructions}},
-		SkillSources:       []config.NamedPath{{Name: "personal", Path: skills}},
+		RuleSources:  []config.NamedPath{{Name: "workspace", Path: rules}},
+		SkillSources: []config.NamedPath{{Name: "personal", Path: skills}},
 		Agents: []config.Agent{{
-			ID:              "codex",
-			Name:            "Codex",
-			SkillPath:       filepath.Join(root, "runtime", "skills"),
-			InstructionPath: filepath.Join(root, "runtime", "AGENTS.md"),
+			ID:        "codex",
+			Name:      "Codex",
+			SkillPath: filepath.Join(root, "runtime", "skills"),
+			RulePath:  filepath.Join(root, "runtime", "AGENTS.md"),
 		}},
 	})
 	if err != nil {
@@ -387,12 +387,12 @@ func testAgency(t *testing.T) *app.Agency {
 	return loaded
 }
 
-func writeInstruction(t *testing.T, path string) {
+func writeRule(t *testing.T, path string) {
 	t.Helper()
-	writeNamedInstruction(t, path, "Language")
+	writeNamedRule(t, path, "Language")
 }
 
-func writeNamedInstruction(t *testing.T, path, title string) {
+func writeNamedRule(t *testing.T, path, title string) {
 	t.Helper()
 	content := "---\ntitle: " + title + "\ndescription: Use before choosing response language\n---\n\nKorean\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {

@@ -36,7 +36,7 @@ func newRootCommand(stdout io.Writer, startTUI StartTUI) *cobra.Command {
 	var values options
 	command := &cobra.Command{
 		Use:           "agency",
-		Short:         "Agency manages agent instructions and skills.",
+		Short:         "Agency manages agent rules and skills.",
 		SilenceErrors: true,
 		SilenceUsage:  true,
 		Args:          cobra.NoArgs,
@@ -58,7 +58,7 @@ func newRootCommand(stdout io.Writer, startTUI StartTUI) *cobra.Command {
 }
 
 func helpText() string {
-	return `Agency manages agent instructions and skills.
+	return `Agency manages agent rules and skills.
 
 Usage: agency [OPTIONS]
 

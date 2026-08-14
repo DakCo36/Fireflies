@@ -1,6 +1,6 @@
 # Agency
 
-Agent instruction과 skill source를 Claude, Codex, Antigravity, OpenCode, Pi runtime에 동기화하는 TUI입니다.
+Agent rule과 skill source를 Claude, Codex, Antigravity, OpenCode, Pi runtime에 동기화하는 TUI입니다.
 
 ## 설치 및 실행
 
@@ -26,11 +26,11 @@ mise exec -- go run ./cmd/agency
 ## 설정
 
 ```yaml
-instructions:
+rules:
   - name: workspace
-    path: Dakco/NightWatch/NightWatch/Settings/Agent/Instructions
+    path: Dakco/NightWatch/NightWatch/Settings/Agent/Rules
   - name: company
-    path: /absolute/path/to/Instructions
+    path: /absolute/path/to/Rules
 
 skills:
   - name: personal
@@ -46,13 +46,13 @@ agents:
   - pi
 ```
 
-`instructions`와 `skills`는 빈 배열이어도 됩니다. `agents`에는 최소 하나의 지원 agent가 필요합니다. 상대 path는 `$HOME`을 기준으로 해석합니다.
+`rules`와 `skills`는 빈 배열이어도 됩니다. `agents`에는 최소 하나의 지원 agent가 필요합니다. 상대 path는 `$HOME`을 기준으로 해석합니다.
 
 같은 source 목록에서 name, 동일 path, 부모·자식 path는 중복될 수 없습니다. 선언한 source directory가 없으면 validation error로 종료합니다.
 
-## Instruction source
+## Rule source
 
-Instruction source는 개별 Markdown 파일과 YAML frontmatter로 관리합니다.
+Rule source는 개별 Markdown 파일과 YAML frontmatter로 관리합니다.
 
 ```markdown
 ---
@@ -68,13 +68,13 @@ description: Use when creating branches, commits, or merge requests.
 TUI에는 `workspace::Git Convention`처럼 source namespace를 표시합니다. Agent runtime에는 title, description, source absolute path를 index로 동기화합니다.
 
 ```markdown
-<!-- agency:instructions:start -->
+<!-- agency:rules:start -->
 # Git Convention
 
 Use when creating branches, commits, or merge requests.
 
-Read [Git Convention](/absolute/path/Instructions/git-convention.md).
-<!-- agency:instructions:end -->
+Read [Git Convention](/absolute/path/Rules/git-convention.md).
+<!-- agency:rules:end -->
 ```
 
 ## Skill source
