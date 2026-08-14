@@ -36,13 +36,16 @@ type InstructionSection struct {
 }
 
 type InstructionSummary struct {
-	Heading      string
-	Registration InstructionRegistration
-	Status       InstructionStatus
+	Heading        string
+	Registration   InstructionRegistration
+	Status         InstructionStatus
+	SourceContent  string
+	RuntimeContent string
 }
 
 type Instruction struct {
 	Path     string
+	Exists   bool
 	Sections []InstructionSection
 }
 
@@ -78,7 +81,9 @@ func Load(source string, configs []config.NamedPath) (Collection, error) {
 			return Collection{}, err
 		}
 		runtimeContent := ""
+		instructionExists := false
 		if _, err := os.Stat(path); err == nil {
+			instructionExists = true
 			runtimeContent, err = readText(path)
 			if err != nil {
 				return Collection{}, err
@@ -96,9 +101,10 @@ func Load(source string, configs []config.NamedPath) (Collection, error) {
 			runtimeSection, found := findSection(runtimeSections, sourceSection.Heading)
 			if !found {
 				summaries = append(summaries, InstructionSummary{
-					Heading:      sourceSection.Heading,
-					Registration: Available,
-					Status:       NoStatus,
+					Heading:       sourceSection.Heading,
+					Registration:  Available,
+					Status:        NoStatus,
+					SourceContent: sourceSection.Content,
 				})
 				continue
 			}
@@ -107,9 +113,11 @@ func Load(source string, configs []config.NamedPath) (Collection, error) {
 				status = Synced
 			}
 			summaries = append(summaries, InstructionSummary{
-				Heading:      sourceSection.Heading,
-				Registration: Registered,
-				Status:       status,
+				Heading:        sourceSection.Heading,
+				Registration:   Registered,
+				Status:         status,
+				SourceContent:  sourceSection.Content,
+				RuntimeContent: runtimeSection.Content,
 			})
 		}
 		for _, runtimeSection := range runtimeSections {
@@ -117,9 +125,10 @@ func Load(source string, configs []config.NamedPath) (Collection, error) {
 				continue
 			}
 			summaries = append(summaries, InstructionSummary{
-				Heading:      runtimeSection.Heading,
-				Registration: Custom,
-				Status:       NoStatus,
+				Heading:        runtimeSection.Heading,
+				Registration:   Custom,
+				Status:         NoStatus,
+				RuntimeContent: runtimeSection.Content,
 			})
 		}
 		staleCount := 0
@@ -133,6 +142,7 @@ func Load(source string, configs []config.NamedPath) (Collection, error) {
 			Installed: isInstalled(agentConfig.Name),
 			Instruction: Instruction{
 				Path:     path,
+				Exists:   instructionExists,
 				Sections: append([]InstructionSection(nil), sections...),
 			},
 			Summaries:         summaries,
@@ -281,6 +291,46 @@ func findSection(sections []InstructionSection, heading string) (InstructionSect
 		}
 	}
 	return InstructionSection{}, false
+}
+
+func DeleteSection(path, heading string) error {
+	if strings.TrimSpace(heading) == "" {
+		return errors.New("InstructionSection heading cannot be empty")
+	}
+	content, err := readText(path)
+	if err != nil {
+		return err
+	}
+	type sectionOffset struct {
+		heading string
+		start   int
+	}
+	var offsets []sectionOffset
+	offset := 0
+	for _, line := range strings.SplitAfter(content, "\n") {
+		text := strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if value, found := strings.CutPrefix(text, "# "); found {
+			offsets = append(offsets, sectionOffset{
+				heading: strings.TrimSpace(value),
+				start:   offset,
+			})
+		}
+		offset += len(line)
+	}
+	for index, section := range offsets {
+		if section.heading != heading {
+			continue
+		}
+		end := len(content)
+		if index+1 < len(offsets) {
+			end = offsets[index+1].start
+		}
+		if err := os.WriteFile(path, []byte(content[:section.start]+content[end:]), 0o644); err != nil {
+			return fmt.Errorf("delete InstructionSection %s from %s: %w", heading, path, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("InstructionSection does not exist: %s", heading)
 }
 
 func isInstalled(name string) bool {
