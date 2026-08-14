@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/tui"
@@ -136,9 +137,7 @@ func TestModelOpensAgentDetailAndSwitchesUsageTab(t *testing.T) {
 func TestAgentDetailKeepsInstructionStatusGapCompact(t *testing.T) {
 	agency := testAgency(t)
 	heading := "Long Instruction Heading"
-	if err := os.WriteFile(filepath.Join(agency.Config.InstructionSource, heading+".md"), []byte("# "+heading+"\n\nContent\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeSourceInstruction(t, agency.Config.InstructionSource, "long-heading.md", heading, "Use for long headings", "Content\n")
 	if err := agency.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -167,9 +166,7 @@ func TestAgentDetailKeepsInstructionStatusGapCompact(t *testing.T) {
 func TestAgentDetailTruncatesLongInstructionOnNarrowScreen(t *testing.T) {
 	agency := testAgency(t)
 	heading := "Very Long Instruction Heading That Does Not Fit"
-	if err := os.WriteFile(filepath.Join(agency.Config.InstructionSource, heading+".md"), []byte("# "+heading+"\n\nContent\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeSourceInstruction(t, agency.Config.InstructionSource, "very-long-heading.md", heading, "Use for long headings", "Content\n")
 	if err := agency.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -198,18 +195,92 @@ func TestAgentDetailTruncatesLongInstructionOnNarrowScreen(t *testing.T) {
 	t.Fatal("Truncated Agent detail instruction row not found")
 }
 
-func TestAgentInstructionMissingOpensHomeContent(t *testing.T) {
-	model := openAgentInstruction(tui.NewModel(testAgency(t), ""), 0)
+func TestAgentInstructionMissingCopiesIndexEntry(t *testing.T) {
+	agency := testAgency(t)
+	model := openAgentInstruction(tui.NewModel(agency, ""), 0)
 
 	view := model.View().Content
-	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(view, "")
-	for _, text := range []string{"Language · Missing", "--- Home", "# Language", "Korean"} {
-		if !strings.Contains(plainView, text) {
-			t.Fatalf("Missing instruction pager missing %q:\n%s", text, view)
+	for _, text := range []string{"Language · Missing", "copy", "view source", "cancel"} {
+		if !strings.Contains(view, text) {
+			t.Fatalf("Missing instruction action menu missing %q:\n%s", text, view)
 		}
 	}
-	if strings.Contains(view, "+++ Agent") {
-		t.Fatalf("Missing instruction pager contains Agent content:\n%s", view)
+	updated, _ := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	content, err := os.ReadFile(agency.Config.Agents[0].Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{
+		"<!-- agency:instructions:start -->",
+		"# Language",
+		"Use when choosing response language",
+		"Read [Language](" + filepath.Join(agency.Config.InstructionSource, "language.md") + ").",
+	} {
+		if !strings.Contains(string(content), text) {
+			t.Fatalf("generated index missing %q:\n%s", text, content)
+		}
+	}
+	if !strings.Contains(model.View().Content, "Synced") {
+		t.Fatalf("copy did not reload status:\n%s", model.View().Content)
+	}
+}
+
+func TestInvalidInstructionDisablesCopy(t *testing.T) {
+	agency := testAgency(t)
+	writeSourceInstruction(t, agency.Config.InstructionSource, "invalid name.md", "Invalid", "Use invalid", "Body\n")
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := openAgentInstruction(tui.NewModel(agency, ""), 0)
+
+	view := model.View().Content
+	if !strings.Contains(view, "38;2;255;95;95") {
+		t.Fatalf("Invalid instruction is not red:\n%s", view)
+	}
+	for _, text := range []string{"Invalid · Invalid", "view source", "cancel"} {
+		if !strings.Contains(view, text) {
+			t.Fatalf("Invalid instruction action menu missing %q:\n%s", text, view)
+		}
+	}
+	if strings.Contains(view, " copy ") || strings.Contains(view, " overwrite ") {
+		t.Fatalf("Invalid instruction permits sync:\n%s", view)
+	}
+}
+
+func TestCursorInstructionCopiesVerbatimFromAgentDetail(t *testing.T) {
+	base := testAgency(t)
+	root := filepath.Dir(base.Config.SkillSource)
+	cursorRules := filepath.Join(root, "project", ".cursor", "rules")
+	configuration := base.Config
+	configuration.CursorRulesTargets = []config.NamedPath{{Name: "Cursor", Path: cursorRules}}
+	agency, err := app.Load(configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := tui.NewModel(agency, "")
+	updated, _ := model.Update(key(tea.KeyDown))
+	model = updated.(*tui.Model)
+	model = openAgentInstruction(model, 0)
+	if !strings.Contains(model.View().Content, "Language · Missing") || !strings.Contains(model.View().Content, "copy") {
+		t.Fatalf("Cursor action menu missing copy:\n%s", model.View().Content)
+	}
+	updated, _ = model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+
+	got, err := os.ReadFile(filepath.Join(cursorRules, "language.mdc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(filepath.Join(configuration.InstructionSource, "language.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("Cursor rule = %q, want %q", got, want)
+	}
+	if !strings.Contains(model.View().Content, "Synced") {
+		t.Fatalf("Cursor copy did not reload status:\n%s", model.View().Content)
 	}
 }
 
@@ -240,7 +311,7 @@ func TestAgentInstructionCustomHighlightsRawMarkdown(t *testing.T) {
 
 	view := model.View().Content
 	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(view, "")
-	for _, text := range []string{"Custom · Custom", "Agent", "# Custom", "```yaml", "language:", "Korean", "enabled:", "true"} {
+	for _, text := range []string{"Custom · Custom", "# Custom", "```yaml", "language:", "Korean", "enabled:", "true"} {
 		if !strings.Contains(plainView, text) {
 			t.Fatalf("Custom instruction pager missing %q:\n%s", text, view)
 		}
@@ -253,7 +324,7 @@ func TestAgentInstructionCustomHighlightsRawMarkdown(t *testing.T) {
 func TestAgentInstructionCustomDeletesSectionAfterConfirmation(t *testing.T) {
 	agency := testAgency(t)
 	writeAgentInstruction(t, agency, "# Language\n\nKorean\n\n# Custom\n\nLocal only\n")
-	model := openAgentInstruction(tui.NewModel(agency, ""), 1)
+	model := openAgentInstruction(tui.NewModel(agency, ""), 2)
 	updated, _ := model.Update(key(tea.KeyRight))
 	model = updated.(*tui.Model)
 	updated, _ = model.Update(key(tea.KeyEnter))
@@ -281,36 +352,114 @@ func TestAgentInstructionCustomDeletesSectionAfterConfirmation(t *testing.T) {
 	}
 }
 
-func TestAgentInstructionSyncedOpensBothContents(t *testing.T) {
+func TestAgentInstructionSyncedDeletesIndexEntryAfterConfirmation(t *testing.T) {
 	agency := testAgency(t)
-	writeAgentInstruction(t, agency, "# Language\n\nKorean\n")
-	model := openAgentInstruction(tui.NewModel(agency, ""), 0)
-
-	view := model.View().Content
-	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(view, "")
-	for _, text := range []string{"Language · Synced", "--- Home", "+++ Agent"} {
-		if !strings.Contains(plainView, text) {
-			t.Fatalf("Synced instruction pager missing %q:\n%s", text, view)
-		}
+	target := agency.Agents.Items[0]
+	if err := agent.SyncInstruction(target, target.Summaries[0], false); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Count(plainView, "# Language") != 2 || strings.Count(plainView, "Korean") != 2 {
-		t.Fatalf("Synced instruction pager does not show both contents:\n%s", view)
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := openAgentInstruction(tui.NewModel(agency, ""), 0)
+	for range 2 {
+		updated, _ := model.Update(key(tea.KeyRight))
+		model = updated.(*tui.Model)
+	}
+	updated, _ := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if !strings.Contains(model.View().Content, "Delete Language from Agent?") {
+		t.Fatalf("delete confirmation missing:\n%s", model.View().Content)
+	}
+	updated, _ = model.Update(key('y'))
+	model = updated.(*tui.Model)
+	if !strings.Contains(model.View().Content, "Missing") {
+		t.Fatalf("delete did not reload status:\n%s", model.View().Content)
 	}
 }
 
-func TestAgentInstructionStaleOpensUnifiedDiff(t *testing.T) {
+func TestAgentInstructionViewsSourceAndGeneratedEntry(t *testing.T) {
 	agency := testAgency(t)
-	writeAgentInstruction(t, agency, "# Language\n\nEnglish\n")
+	target := agency.Agents.Items[0]
+	if err := agent.SyncInstruction(target, target.Summaries[0], false); err != nil {
+		t.Fatal(err)
+	}
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
 	model := openAgentInstruction(tui.NewModel(agency, ""), 0)
+	updated, _ := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if !strings.Contains(model.View().Content, "title: Language") || !strings.Contains(model.View().Content, "Language · Home") {
+		t.Fatalf("source pager missing content:\n%s", model.View().Content)
+	}
+	updated, _ = model.Update(key('q'))
+	model = updated.(*tui.Model)
+	updated, _ = model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	updated, _ = model.Update(key(tea.KeyRight))
+	model = updated.(*tui.Model)
+	updated, _ = model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(model.View().Content, "")
+	if !strings.Contains(plainView, "Read") || !strings.Contains(plainView, "Language · Synced") || !strings.Contains(plainView, "Use when choosing response language") {
+		t.Fatalf("generated entry pager missing content:\n%s", model.View().Content)
+	}
+}
+
+func TestAgentInstructionStaleConfirmsOverwrite(t *testing.T) {
+	agency := testAgency(t)
+	target := agency.Agents.Items[0]
+	if err := agent.SyncInstruction(target, target.Summaries[0], false); err != nil {
+		t.Fatal(err)
+	}
+	writeSourceInstruction(t, agency.Config.InstructionSource, "language.md", "Language", "Use before choosing response language", "Korean\n")
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := openAgentInstruction(tui.NewModel(agency, ""), 0)
+	if !strings.Contains(model.View().Content, "overwrite") {
+		t.Fatalf("Stale action menu missing overwrite:\n%s", model.View().Content)
+	}
+	updated, _ := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if !strings.Contains(model.View().Content, "Press y to confirm") {
+		t.Fatalf("overwrite confirmation missing:\n%s", model.View().Content)
+	}
+	updated, _ = model.Update(key('y'))
+	model = updated.(*tui.Model)
+	if !strings.Contains(model.View().Content, "Synced") {
+		t.Fatalf("overwrite did not reload status:\n%s", model.View().Content)
+	}
+}
+
+func TestAgentInstructionStaleOpensGeneratedIndexDiff(t *testing.T) {
+	agency := testAgency(t)
+	target := agency.Agents.Items[0]
+	if err := agent.SyncInstruction(target, target.Summaries[0], false); err != nil {
+		t.Fatal(err)
+	}
+	writeSourceInstruction(t, agency.Config.InstructionSource, "language.md", "Language", "Use before choosing response language", "Korean\n")
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := openAgentInstruction(tui.NewModel(agency, ""), 0)
+	updated, _ := model.Update(key(tea.KeyRight))
+	model = updated.(*tui.Model)
+	updated, _ = model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
 
 	plainView := regexp.MustCompile(`\x1b\[[0-9;:]*m`).ReplaceAllString(model.View().Content, "")
-	for _, text := range []string{"Language · Stale", "--- Home", "+++ Agent", "-Korean", "+English"} {
+	for _, text := range []string{
+		"Language · Stale",
+		"--- Home",
+		"+++ Agent",
+		"-Use before choosing response language",
+		"+Use when choosing response language",
+	} {
 		if !strings.Contains(plainView, text) {
-			t.Fatalf("Stale instruction diff missing %q:\n%s", text, plainView)
+			t.Fatalf("generated index diff missing %q:\n%s", text, plainView)
 		}
-	}
-	if strings.Contains(plainView, " │ ") {
-		t.Fatalf("Stale instruction uses side-by-side diff:\n%s", plainView)
 	}
 }
 
@@ -353,6 +502,23 @@ func TestModelRestoresPersistedTabsAndLegacyRules(t *testing.T) {
 	model = tui.NewModel(testAgency(t), statePath)
 	if !strings.Contains(model.View().Content, "Installed") {
 		t.Fatalf("legacy rules tab not restored as Agent:\n%s", model.View().Content)
+	}
+}
+
+func TestModelPersistsPrimaryTab(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "agency", "ui-state.json")
+	model := tui.NewModel(testAgency(t), statePath)
+	updated, _ := model.Update(key(tea.KeyTab))
+	model = updated.(*tui.Model)
+	if !strings.Contains(model.View().Content, "Local") {
+		t.Fatalf("Tab did not open Skills:\n%s", model.View().Content)
+	}
+	content, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), `"primary_tab": "skills"`) {
+		t.Fatalf("persisted state = %s", content)
 	}
 }
 
@@ -573,9 +739,7 @@ func testAgency(t *testing.T) *app.Agency {
 	if err := os.MkdirAll(instructions, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(instructions, "Language.md"), []byte("# Language\n\nKorean\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeSourceInstruction(t, instructions, "language.md", "Language", "Use when choosing response language", "Korean\n")
 
 	agency, err := app.Load(config.Config{
 		SkillSource:       filepath.Join(root, "Skills"),
@@ -587,6 +751,17 @@ func testAgency(t *testing.T) *app.Agency {
 		t.Fatal(err)
 	}
 	return agency
+}
+
+func writeSourceInstruction(t *testing.T, directory, filename, title, description, body string) {
+	t.Helper()
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\ntitle: " + title + "\ndescription: " + description + "\n---\n\n" + body
+	if err := os.WriteFile(filepath.Join(directory, filename), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func testAgencyWithUpstream(t *testing.T) *app.Agency {

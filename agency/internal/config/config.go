@@ -17,6 +17,7 @@ type Options struct {
 	InstructionSource    string
 	SkillTargets         []NamedPath
 	Agents               []NamedPath
+	CursorRulesTargets   []NamedPath
 	IncludeCodexSystem   bool
 	UseFrontmatterName   bool
 }
@@ -32,6 +33,7 @@ type Config struct {
 	SkillTargets         []NamedPath
 	InstructionSource    string
 	Agents               []NamedPath
+	CursorRulesTargets   []NamedPath
 	UseFrontmatterName   bool
 }
 
@@ -123,6 +125,10 @@ func Resolve(options Options) (Config, error) {
 	} else if agents, err = expandNamedPaths(agents); err != nil {
 		return Config{}, err
 	}
+	cursorRulesTargets, err := expandNamedPaths(options.CursorRulesTargets)
+	if err != nil {
+		return Config{}, err
+	}
 
 	return Config{
 		SkillSource:          skillSource,
@@ -130,6 +136,7 @@ func Resolve(options Options) (Config, error) {
 		SkillTargets:         skillTargets,
 		InstructionSource:    instructionSource,
 		Agents:               agents,
+		CursorRulesTargets:   cursorRulesTargets,
 		UseFrontmatterName:   options.UseFrontmatterName,
 	}, nil
 }

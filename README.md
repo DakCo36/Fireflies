@@ -4,26 +4,4 @@
 
 ## Applications
 
-### Agency
-
-Agent instruction과 skill 원본을 Claude, Codex, Gemini, OpenCode runtime에 동기화합니다.
-
-```bash
-cd agency
-go install ./cmd/agency
-agency --home ~/Dakco/NightWatch/NightWatch/Settings/Agent
-```
-
-기본 home은 환경 변수로 지정할 수 있습니다. `--home`이 환경 변수보다 우선합니다.
-
-```bash
-export AGENCY_HOME=~/Dakco/NightWatch/NightWatch/Settings/Agent
-agency
-```
-
-개발 중에는 `go run`으로 실행할 수 있습니다.
-
-```bash
-cd agency
-go run ./cmd/agency --home "$AGENCY_HOME"
-```
+- [Agency](./agency/README.md): Agent instruction과 skill runtime 동기화 CLI

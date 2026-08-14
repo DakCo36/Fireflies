@@ -15,7 +15,11 @@ type Agency struct {
 }
 
 func Load(configuration config.Config) (*Agency, error) {
-	agents, err := agent.Load(configuration.InstructionSource, configuration.Agents)
+	agents, err := agent.Load(
+		configuration.InstructionSource,
+		configuration.Agents,
+		configuration.CursorRulesTargets,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +45,11 @@ func Load(configuration config.Config) (*Agency, error) {
 }
 
 func (agency *Agency) Reload() error {
-	agents, err := agent.Load(agency.Config.InstructionSource, agency.Config.Agents)
+	agents, err := agent.Load(
+		agency.Config.InstructionSource,
+		agency.Config.Agents,
+		agency.Config.CursorRulesTargets,
+	)
 	if err != nil {
 		return err
 	}

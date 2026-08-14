@@ -133,6 +133,10 @@ func TestResolveUsesCustomNamedPaths(t *testing.T) {
 			Name: "Test",
 			Path: filepath.Join(root, "AGENTS.md"),
 		}},
+		CursorRulesTargets: []config.NamedPath{{
+			Name: "Project Cursor",
+			Path: filepath.Join(root, "project", ".cursor", "rules"),
+		}},
 	})
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
@@ -146,6 +150,13 @@ func TestResolveUsesCustomNamedPaths(t *testing.T) {
 	}
 	if got := names(resolved.Agents); !reflect.DeepEqual(got, []string{"Test"}) {
 		t.Fatalf("agent names = %v", got)
+	}
+	if got := names(resolved.CursorRulesTargets); !reflect.DeepEqual(got, []string{"Project Cursor"}) {
+		t.Fatalf("Cursor rule target names = %v", got)
+	}
+	wantCursorPath := filepath.Join(root, "project", ".cursor", "rules")
+	if resolved.CursorRulesTargets[0].Path != wantCursorPath {
+		t.Fatalf("Cursor rule target path = %q, want %q", resolved.CursorRulesTargets[0].Path, wantCursorPath)
 	}
 }
 
