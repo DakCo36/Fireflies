@@ -1,6 +1,7 @@
 package app_test
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -31,5 +32,41 @@ func TestLoadCombinesAgentsSkillsAndReport(t *testing.T) {
 	}
 	if loaded.Report.Targets["Runtime"].StaleCount != 1 {
 		t.Fatalf("runtime report = %#v", loaded.Report.Targets["Runtime"])
+	}
+}
+
+func TestReloadRefreshesInstructions(t *testing.T) {
+	root := t.TempDir()
+	skills := filepath.Join(root, "Skills")
+	instructions := filepath.Join(root, "Instructions")
+	for _, directory := range []string{skills, instructions} {
+		if err := os.MkdirAll(directory, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(instructions, "git.md")
+	writeInstruction := func(title string) {
+		t.Helper()
+		content := "---\ntitle: " + title + "\ndescription: Use Git\n---\n\nBody\n"
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeInstruction("Git")
+	loaded, err := app.Load(config.Config{
+		SkillSource:       skills,
+		SkillTargets:      []config.NamedPath{{Name: "Runtime", Path: filepath.Join(root, "runtime")}},
+		InstructionSource: instructions,
+		Agents:            []config.NamedPath{{Name: "Codex", Path: filepath.Join(root, "AGENTS.md")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeInstruction("Git Workflow")
+	if err := loaded.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.Agents.Items[0].Summaries[0].Heading; got != "Git Workflow" {
+		t.Fatalf("reloaded heading = %q", got)
 	}
 }

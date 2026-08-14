@@ -141,3 +141,39 @@ func TestExecuteOutputPriorityAndTUIOverride(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutePassesCursorRulesTargetsToTUI(t *testing.T) {
+	root := t.TempDir()
+	instructions := filepath.Join(root, "Instructions")
+	if err := os.MkdirAll(instructions, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\ntitle: Git Convention\ndescription: Use when committing\n---\n\nBody\n"
+	if err := os.WriteFile(filepath.Join(instructions, "git-convention.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cursorRules := filepath.Join(root, "project", ".cursor", "rules")
+	var captured *app.Agency
+	startTUI := func(agency *app.Agency) error {
+		captured = agency
+		return nil
+	}
+	var stdout, stderr bytes.Buffer
+
+	exitCode := cli.Execute([]string{
+		"--source", filepath.Join(root, "Skills"),
+		"--agents-source", instructions,
+		"--no-upstream",
+		"--cursor-rules-target", "Project=" + cursorRules,
+	}, &stdout, &stderr, startTUI)
+
+	if exitCode != 0 || captured == nil {
+		t.Fatalf("exit=%d captured=%v stderr=%q", exitCode, captured != nil, stderr.String())
+	}
+	if len(captured.Config.CursorRulesTargets) != 1 || captured.Config.CursorRulesTargets[0].Path != cursorRules {
+		t.Fatalf("CursorRulesTargets = %#v", captured.Config.CursorRulesTargets)
+	}
+	if len(captured.Agents.Items) != 6 || string(captured.Agents.Items[5].Mode) != "CursorRules" {
+		t.Fatalf("Agents = %#v", captured.Agents.Items)
+	}
+}

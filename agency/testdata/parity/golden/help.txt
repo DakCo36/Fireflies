@@ -17,6 +17,8 @@ Options:
           Runtime target in NAME=PATH format. Can be repeated.
       --agents-target <AGENTS_TARGET>
           Agent Instruction path in NAME=PATH format. Can be repeated.
+      --cursor-rules-target <CURSOR_RULES_TARGET>
+          Cursor rules directory in NAME=PATH format. Can be repeated.
       --include-codex-system
           Include ~/.codex/skills/.system as a separate target.
       --frontmatter-name

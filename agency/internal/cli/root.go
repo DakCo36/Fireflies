@@ -25,6 +25,7 @@ type options struct {
 	agentsSource       string
 	targets            []string
 	agentsTargets      []string
+	cursorRulesTargets []string
 	includeCodexSystem bool
 	frontmatterName    bool
 	json               bool
@@ -98,6 +99,7 @@ func newRootCommand(stdout io.Writer, startTUI StartTUI) *cobra.Command {
 	flags.StringVar(&values.agentsSource, "agents-source", "", "Instruction source directory. Defaults to HOME/Instructions.")
 	flags.StringArrayVar(&values.targets, "target", nil, "Runtime target in NAME=PATH format. Can be repeated.")
 	flags.StringArrayVar(&values.agentsTargets, "agents-target", nil, "Agent Instruction path in NAME=PATH format. Can be repeated.")
+	flags.StringArrayVar(&values.cursorRulesTargets, "cursor-rules-target", nil, "Cursor rules directory in NAME=PATH format. Can be repeated.")
 	flags.BoolVar(&values.includeCodexSystem, "include-codex-system", false, "Include ~/.codex/skills/.system as a separate target.")
 	flags.BoolVar(&values.frontmatterName, "frontmatter-name", false, "Compare using the frontmatter name instead of the directory name.")
 	flags.BoolVar(&values.json, "json", false, "Print JSON instead of text.")
@@ -129,6 +131,8 @@ Options:
           Runtime target in NAME=PATH format. Can be repeated.
       --agents-target <AGENTS_TARGET>
           Agent Instruction path in NAME=PATH format. Can be repeated.
+      --cursor-rules-target <CURSOR_RULES_TARGET>
+          Cursor rules directory in NAME=PATH format. Can be repeated.
       --include-codex-system
           Include ~/.codex/skills/.system as a separate target.
       --frontmatter-name
@@ -163,6 +167,10 @@ func run(values options, stdout io.Writer, startTUI StartTUI) error {
 	if err != nil {
 		return err
 	}
+	cursorRulesTargets, err := parseNamedPaths(values.cursorRulesTargets)
+	if err != nil {
+		return err
+	}
 	configuration, err := config.Resolve(config.Options{
 		Home:                 values.home,
 		SkillSource:          values.source,
@@ -171,6 +179,7 @@ func run(values options, stdout io.Writer, startTUI StartTUI) error {
 		InstructionSource:    values.agentsSource,
 		SkillTargets:         targets,
 		Agents:               agents,
+		CursorRulesTargets:   cursorRulesTargets,
 		IncludeCodexSystem:   values.includeCodexSystem,
 		UseFrontmatterName:   values.frontmatterName,
 	})
