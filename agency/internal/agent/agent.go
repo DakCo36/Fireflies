@@ -454,7 +454,7 @@ func readLinkPath(section InstructionSection) (string, error) {
 func renderIndexEntry(source sourceInstruction) string {
 	title := escapeLinkLabel(source.title)
 	path := (&url.URL{Path: filepath.ToSlash(source.path)}).EscapedPath()
-	return "# " + source.title + "\n\n" + source.description + "\n\nRead [" + title + "](" + path + ")."
+	return "# " + source.title + "\n\n" + source.description + "\nRead [" + title + "](" + path + ")."
 }
 
 func escapeLinkLabel(value string) string {

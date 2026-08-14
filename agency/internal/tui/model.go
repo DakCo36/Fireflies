@@ -29,6 +29,7 @@ const (
 	instructionFound           = "✓"
 	instructionAbsent          = "✗"
 	instructionColumnTitle     = "Instruction"
+	instructionNamespace       = "::"
 	instructionTruncationTail  = "..."
 	instructionTextPadding     = 2
 	instructionMinimumWidth    = len(instructionColumnTitle) + instructionTextPadding
@@ -185,7 +186,7 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				model.confirmQuit = true
 			}
-		case "r":
+		case "r", "R":
 			if model.agency.Reload() == nil {
 				model.clampSelections()
 			}
@@ -399,7 +400,7 @@ func instructionDisplayName(instruction agent.InstructionSummary) string {
 	if instruction.SourceName == "" {
 		return instruction.Heading
 	}
-	return instruction.SourceName + ":" + instruction.Heading
+	return instruction.SourceName + instructionNamespace + instruction.Heading
 }
 
 func (model *Model) renderSkills() string {
@@ -801,21 +802,21 @@ func (model *Model) openSelectedAgentInstruction() {
 }
 
 func renderUnifiedInstructionDiff(instruction agent.InstructionSummary) string {
-	leftContent := instruction.ExpectedContent
-	if leftContent == "" {
-		leftContent = instruction.SourceContent
+	homeContent := instruction.ExpectedContent
+	if homeContent == "" {
+		homeContent = instruction.SourceContent
 	}
-	left := strings.Split(leftContent, "\n")
-	right := strings.Split(instruction.RuntimeContent, "\n")
+	agentLines := strings.Split(instruction.RuntimeContent, "\n")
+	homeLines := strings.Split(homeContent, "\n")
 	deleted := lipgloss.NewStyle().Foreground(lipgloss.Red)
 	inserted := lipgloss.NewStyle().Foreground(lipgloss.Green)
 	hunk := lipgloss.NewStyle().Foreground(lipgloss.Cyan)
 	lines := []string{
-		deleted.Render("--- Home"),
-		inserted.Render("+++ Agent"),
-		hunk.Render(fmt.Sprintf("@@ -1,%d +1,%d @@", len(left), len(right))),
+		deleted.Render("--- Agent"),
+		inserted.Render("+++ Home"),
+		hunk.Render(fmt.Sprintf("@@ -1,%d +1,%d @@", len(agentLines), len(homeLines))),
 	}
-	for _, row := range BuildDiffRows(left, right) {
+	for _, row := range BuildDiffRows(agentLines, homeLines) {
 		switch row.Kind {
 		case DiffDelete:
 			lines = append(lines, deleted.Render("-"+row.Left))

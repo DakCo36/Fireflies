@@ -61,9 +61,9 @@ var supportedAgents = map[string]agentDefinition{
 		skillPath:       ".codex/skills",
 		instructionPath: ".codex/AGENTS.md",
 	},
-	"gemini": {
-		name:            "Gemini",
-		skillPath:       ".gemini/skills",
+	"antigravity": {
+		name:            "Antigravity",
+		skillPath:       ".gemini/config/skills",
 		instructionPath: ".gemini/GEMINI.md",
 	},
 	"opencode": {

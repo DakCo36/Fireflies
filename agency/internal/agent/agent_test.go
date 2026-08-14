@@ -106,8 +106,8 @@ func TestIndexTargetSyncsSelectedInstructionsInsideManagedBlock(t *testing.T) {
 	content := readFile(t, runtime)
 	want := "# Custom\n\nKeep me.\n\n" +
 		"<!-- agency:instructions:start -->\n" +
-		"# A First\n\nUse first\n\nRead [A First](" + filepath.Join(source, "a-first.md") + ").\n\n" +
-		"# Z Last\n\nUse last\n\nRead [Z Last](" + filepath.Join(source, "z-last.md") + ").\n" +
+		"# A First\n\nUse first\nRead [A First](" + filepath.Join(source, "a-first.md") + ").\n\n" +
+		"# Z Last\n\nUse last\nRead [Z Last](" + filepath.Join(source, "z-last.md") + ").\n" +
 		"<!-- agency:instructions:end -->\n"
 	if content != want {
 		t.Fatalf("runtime content:\n%s\nwant:\n%s", content, want)

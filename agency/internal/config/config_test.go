@@ -26,7 +26,7 @@ skills:
 agents:
   - claude
   - codex
-  - gemini
+  - antigravity
   - opencode
   - pi
 `)
@@ -46,7 +46,7 @@ agents:
 	}{
 		{"claude", ".claude/skills", ".claude/CLAUDE.md"},
 		{"codex", ".codex/skills", ".codex/AGENTS.md"},
-		{"gemini", ".gemini/skills", ".gemini/GEMINI.md"},
+		{"antigravity", ".gemini/config/skills", ".gemini/GEMINI.md"},
 		{"opencode", ".config/opencode/skills", ".config/opencode/AGENTS.md"},
 		{"pi", ".pi/agent/skills", ".pi/agent/AGENTS.md"},
 	}

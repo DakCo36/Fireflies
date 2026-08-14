@@ -38,7 +38,7 @@ func TestModelShowsNamespacedInstructionAndCopiesIt(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "workspace:Language") {
+	if !strings.Contains(model.View().Content, "workspace::Language") {
 		t.Fatalf("instruction namespace missing:\n%s", model.View().Content)
 	}
 	model = update(model, key(tea.KeyEnter))
@@ -189,8 +189,16 @@ func TestModelDiffsViewsAndDeletesManagedInstruction(t *testing.T) {
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "--- Home") || !strings.Contains(model.View().Content, "+++ Agent") {
-		t.Fatalf("instruction diff missing:\n%s", model.View().Content)
+	diff := model.View().Content
+	for _, expected := range []string{
+		"--- Agent",
+		"+++ Home",
+		"-Use before choosing response language",
+		"+Use when choosing response language",
+	} {
+		if !strings.Contains(diff, expected) {
+			t.Fatalf("instruction diff missing %q:\n%s", expected, diff)
+		}
 	}
 	model = update(model, key('q'))
 	model = update(model, key(tea.KeyEnter))
@@ -233,6 +241,69 @@ func TestModelNavigationReloadAndCancel(t *testing.T) {
 	model = update(model, key(tea.KeyEscape))
 	if !strings.Contains(model.View().Content, "Instruction Path") {
 		t.Fatalf("navigation did not return to Agent view:\n%s", model.View().Content)
+	}
+}
+
+func TestModelRefreshesEveryPageWithR(t *testing.T) {
+	tests := []struct {
+		name      string
+		openPage  func(*tui.Model) *tui.Model
+		addSource func(*testing.T, *app.Agency)
+		showData  func(*tui.Model) *tui.Model
+		want      string
+	}{
+		{
+			name:     "Agent",
+			openPage: func(model *tui.Model) *tui.Model { return model },
+			addSource: func(t *testing.T, agency *app.Agency) {
+				writeNamedInstruction(t, filepath.Join(agency.Config.InstructionSources[0].Path, "testing.md"), "Testing")
+			},
+			showData: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyEnter)) },
+			want:     "workspace::Testing",
+		},
+		{
+			name:     "Instructions",
+			openPage: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyEnter)) },
+			addSource: func(t *testing.T, agency *app.Agency) {
+				writeNamedInstruction(t, filepath.Join(agency.Config.InstructionSources[0].Path, "testing.md"), "Testing")
+			},
+			showData: func(model *tui.Model) *tui.Model { return model },
+			want:     "workspace::Testing",
+		},
+		{
+			name: "Usage",
+			openPage: func(model *tui.Model) *tui.Model {
+				model = update(model, key(tea.KeyEnter))
+				return update(model, key(tea.KeyTab))
+			},
+			addSource: func(t *testing.T, agency *app.Agency) {
+				writeNamedInstruction(t, filepath.Join(agency.Config.InstructionSources[0].Path, "testing.md"), "Testing")
+			},
+			showData: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyTab)) },
+			want:     "workspace::Testing",
+		},
+		{
+			name:     "Skills",
+			openPage: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyTab)) },
+			addSource: func(t *testing.T, agency *app.Agency) {
+				writeSkill(t, filepath.Join(agency.Config.SkillSources[0].Path, "testing"), "testing", "source")
+			},
+			showData: func(model *tui.Model) *tui.Model { return model },
+			want:     "personal:testing",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			agency := testAgency(t)
+			model := test.openPage(sizedModel(t, agency))
+			test.addSource(t, agency)
+			model = update(model, key('R'))
+			model = test.showData(model)
+			if !strings.Contains(model.View().Content, test.want) {
+				t.Fatalf("page did not refresh %q:\n%s", test.want, model.View().Content)
+			}
+		})
 	}
 }
 
@@ -318,7 +389,12 @@ func testAgency(t *testing.T) *app.Agency {
 
 func writeInstruction(t *testing.T, path string) {
 	t.Helper()
-	content := "---\ntitle: Language\ndescription: Use before choosing response language\n---\n\nKorean\n"
+	writeNamedInstruction(t, path, "Language")
+}
+
+func writeNamedInstruction(t *testing.T, path, title string) {
+	t.Helper()
+	content := "---\ntitle: " + title + "\ndescription: Use before choosing response language\n---\n\nKorean\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}

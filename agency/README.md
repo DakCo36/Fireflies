@@ -1,6 +1,6 @@
 # Agency
 
-Agent instruction과 skill source를 Claude, Codex, Gemini, OpenCode, Pi runtime에 동기화하는 TUI입니다.
+Agent instruction과 skill source를 Claude, Codex, Antigravity, OpenCode, Pi runtime에 동기화하는 TUI입니다.
 
 ## 설치 및 실행
 
@@ -41,7 +41,7 @@ skills:
 agents:
   - claude
   - codex
-  - gemini
+  - antigravity
   - opencode
   - pi
 ```
@@ -65,7 +65,7 @@ description: Use when creating branches, commits, or merge requests.
 본문은 자유로운 Markdown으로 작성합니다.
 ```
 
-TUI에는 `workspace:Git Convention`처럼 source namespace를 표시합니다. Agent runtime에는 title, description, source absolute path를 index로 동기화합니다.
+TUI에는 `workspace::Git Convention`처럼 source namespace를 표시합니다. Agent runtime에는 title, description, source absolute path를 index로 동기화합니다.
 
 ```markdown
 <!-- agency:instructions:start -->
