@@ -38,3 +38,18 @@ func TestBuildDiffRowsAlignsUnevenInsertAndDelete(t *testing.T) {
 		t.Fatalf("BuildDiffRows() = %#v, want %#v", rows, want)
 	}
 }
+
+func TestBuildDiffRowsPreservesBlankLines(t *testing.T) {
+	rows := tui.BuildDiffRows(
+		[]string{"keep", "", "old"},
+		[]string{"keep", "", "new"},
+	)
+	want := []tui.DiffRow{
+		{LeftNumber: 1, Left: "keep", RightNumber: 1, Right: "keep", Kind: tui.DiffEqual},
+		{LeftNumber: 2, RightNumber: 2, Kind: tui.DiffEqual},
+		{LeftNumber: 3, Left: "old", RightNumber: 3, Right: "new", Kind: tui.DiffChange},
+	}
+	if !reflect.DeepEqual(rows, want) {
+		t.Fatalf("BuildDiffRows() = %#v, want %#v", rows, want)
+	}
+}

@@ -3,7 +3,6 @@ package app
 import (
 	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
-	"gitlab.com/wonjaek36/fireflies/agency/internal/report"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/skills"
 )
 
@@ -11,56 +10,37 @@ type Agency struct {
 	Config config.Config
 	Agents agent.Collection
 	Skills *skills.Manager
-	Report report.Report
 }
 
 func Load(configuration config.Config) (*Agency, error) {
-	agents, err := agent.Load(
-		configuration.InstructionSource,
-		configuration.Agents,
-		configuration.CursorRulesTargets,
-	)
+	instructionTargets, skillTargets := targets(configuration.Agents)
+	agents, err := agent.Load(configuration.InstructionSources, instructionTargets)
 	if err != nil {
 		return nil, err
 	}
-	skillManager, err := skills.LoadManager(
-		configuration.SkillSource,
-		configuration.UpstreamSkillSources,
-		configuration.SkillTargets,
-		configuration.UseFrontmatterName,
-	)
+	skillManager, err := skills.LoadManager(configuration.SkillSources, skillTargets)
 	if err != nil {
 		return nil, err
 	}
-	builtReport, err := report.Build(skillManager.Source(), skillManager.Targets())
-	if err != nil {
-		return nil, err
-	}
-	return &Agency{
-		Config: configuration,
-		Agents: agents,
-		Skills: skillManager,
-		Report: builtReport,
-	}, nil
+	return &Agency{Config: configuration, Agents: agents, Skills: skillManager}, nil
 }
 
 func (agency *Agency) Reload() error {
-	agents, err := agent.Load(
-		agency.Config.InstructionSource,
-		agency.Config.Agents,
-		agency.Config.CursorRulesTargets,
-	)
+	instructionTargets, _ := targets(agency.Config.Agents)
+	agents, err := agent.Load(agency.Config.InstructionSources, instructionTargets)
 	if err != nil {
 		return err
 	}
 	agency.Agents = agents
-	if err := agency.Skills.Reload(); err != nil {
-		return err
+	return agency.Skills.Reload()
+}
+
+func targets(agents []config.Agent) ([]config.NamedPath, []config.NamedPath) {
+	instructions := make([]config.NamedPath, 0, len(agents))
+	skills := make([]config.NamedPath, 0, len(agents))
+	for _, configured := range agents {
+		instructions = append(instructions, config.NamedPath{Name: configured.Name, Path: configured.InstructionPath})
+		skills = append(skills, config.NamedPath{Name: configured.Name, Path: configured.SkillPath})
 	}
-	builtReport, err := report.Build(agency.Skills.Source(), agency.Skills.Targets())
-	if err != nil {
-		return err
-	}
-	agency.Report = builtReport
-	return nil
+	return instructions, skills
 }

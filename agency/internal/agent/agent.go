@@ -42,19 +42,13 @@ const (
 	Custom     InstructionRegistration = "Custom"
 )
 
-type SyncMode string
-
-const (
-	IndexFile   SyncMode = "IndexFile"
-	CursorRules SyncMode = "CursorRules"
-)
-
 type InstructionSection struct {
 	Heading string
 	Content string
 }
 
 type InstructionSummary struct {
+	SourceName       string
 	Filename         string
 	Heading          string
 	Description      string
@@ -63,7 +57,6 @@ type InstructionSummary struct {
 	SourcePath       string
 	SourceContent    string
 	ExpectedContent  string
-	RuntimePath      string
 	RuntimeContent   string
 	Managed          bool
 	ValidationErrors []string
@@ -77,8 +70,6 @@ type Instruction struct {
 
 type Agent struct {
 	Name              string
-	Installed         bool
-	Mode              SyncMode
 	Instruction       Instruction
 	Summaries         []InstructionSummary
 	SectionCount      int
@@ -86,13 +77,11 @@ type Agent struct {
 }
 
 type Collection struct {
-	Source        string
-	Configs       []config.NamedPath
-	CursorConfigs []config.NamedPath
-	Items         []Agent
+	Items []Agent
 }
 
 type sourceInstruction struct {
+	sourceName       string
 	filename         string
 	title            string
 	description      string
@@ -118,72 +107,64 @@ type managedBlock struct {
 	found   bool
 }
 
-func Load(source string, configs, cursorConfigs []config.NamedPath) (Collection, error) {
-	expandedSource, err := config.ExpandPath(source)
-	if err != nil {
-		return Collection{}, err
-	}
-	sources, err := loadSources(expandedSource)
+func Load(sourceConfigs, targets []config.NamedPath) (Collection, error) {
+	sources, err := loadSources(sourceConfigs)
 	if err != nil {
 		return Collection{}, err
 	}
 
-	items := make([]Agent, 0, len(configs)+len(cursorConfigs))
-	for _, target := range configs {
+	items := make([]Agent, 0, len(targets))
+	for _, target := range targets {
 		loaded, err := loadIndexTarget(sources, target)
 		if err != nil {
 			return Collection{}, err
 		}
 		items = append(items, loaded)
 	}
-	for _, target := range cursorConfigs {
-		loaded, err := loadCursorTarget(sources, target)
-		if err != nil {
-			return Collection{}, err
-		}
-		items = append(items, loaded)
-	}
-
-	return Collection{
-		Source:        expandedSource,
-		Configs:       append([]config.NamedPath(nil), configs...),
-		CursorConfigs: append([]config.NamedPath(nil), cursorConfigs...),
-		Items:         items,
-	}, nil
+	return Collection{Items: items}, nil
 }
 
-func loadSources(source string) ([]sourceInstruction, error) {
-	info, err := os.Stat(source)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("Instruction source must be a directory: %s", source)
-	}
-
-	entries, err := os.ReadDir(source)
-	if err != nil {
-		return nil, fmt.Errorf("read Instruction source directory %s: %w", source, err)
-	}
+func loadSources(configs []config.NamedPath) ([]sourceInstruction, error) {
 	var instructions []sourceInstruction
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
-			continue
+	for _, source := range configs {
+		info, err := os.Stat(source.Path)
+		if err != nil {
+			return nil, err
 		}
-		instructions = append(instructions, loadSource(filepath.Join(source, entry.Name()), entry.Name()))
+		if !info.IsDir() {
+			return nil, fmt.Errorf("Instruction source must be a directory: %s", source.Path)
+		}
+		entries, err := os.ReadDir(source.Path)
+		if err != nil {
+			return nil, fmt.Errorf("read Instruction source directory %s: %w", source.Path, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
+				continue
+			}
+			instructions = append(instructions, loadSource(
+				filepath.Join(source.Path, entry.Name()),
+				source.Name,
+				entry.Name(),
+			))
+		}
 	}
 	markDuplicateTitles(instructions)
+	sort.Slice(instructions, func(left, right int) bool {
+		if instructions[left].sourceName == instructions[right].sourceName {
+			return instructions[left].filename < instructions[right].filename
+		}
+		return instructions[left].sourceName < instructions[right].sourceName
+	})
 	return instructions, nil
 }
 
-func loadSource(path, filename string) sourceInstruction {
+func loadSource(path, sourceName, filename string) sourceInstruction {
 	instruction := sourceInstruction{
-		filename: filename,
-		path:     path,
-		title:    strings.TrimSuffix(filename, filepath.Ext(filename)),
+		sourceName: sourceName,
+		filename:   filename,
+		path:       path,
+		title:      strings.TrimSuffix(filename, filepath.Ext(filename)),
 	}
 	if !instructionFilenamePattern.MatchString(filename) {
 		instruction.validationErrors = append(instruction.validationErrors,
@@ -300,10 +281,7 @@ func markDuplicateTitles(instructions []sourceInstruction) {
 }
 
 func loadIndexTarget(sources []sourceInstruction, target config.NamedPath) (Agent, error) {
-	path, err := config.ExpandPath(target.Path)
-	if err != nil {
-		return Agent{}, err
-	}
+	path := target.Path
 	content, exists, err := readOptionalText(path)
 	if err != nil {
 		return Agent{}, err
@@ -378,9 +356,7 @@ func loadIndexTarget(sources []sourceInstruction, target config.NamedPath) (Agen
 		})
 	}
 	return Agent{
-		Name:      target.Name,
-		Installed: isInstalled(target.Name),
-		Mode:      IndexFile,
+		Name: target.Name,
 		Instruction: Instruction{
 			Path:     path,
 			Exists:   exists,
@@ -392,96 +368,9 @@ func loadIndexTarget(sources []sourceInstruction, target config.NamedPath) (Agen
 	}, nil
 }
 
-func loadCursorTarget(sources []sourceInstruction, target config.NamedPath) (Agent, error) {
-	path, err := config.ExpandPath(target.Path)
-	if err != nil {
-		return Agent{}, err
-	}
-	info, err := os.Stat(path)
-	exists := err == nil && info.IsDir()
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return Agent{}, err
-	}
-	runtimeFiles := make(map[string]string)
-	if exists {
-		entries, err := os.ReadDir(path)
-		if err != nil {
-			return Agent{}, err
-		}
-		for _, entry := range entries {
-			if entry.IsDir() || filepath.Ext(entry.Name()) != ".mdc" {
-				continue
-			}
-			runtimeFiles[entry.Name()] = filepath.Join(path, entry.Name())
-		}
-	}
-
-	summaries := make([]InstructionSummary, 0, len(sources)+len(runtimeFiles))
-	knownRuntimeFiles := make(map[string]bool, len(sources))
-	for _, source := range sources {
-		summary := sourceSummary(source)
-		runtimeFilename := strings.TrimSuffix(source.filename, filepath.Ext(source.filename)) + ".mdc"
-		knownRuntimeFiles[runtimeFilename] = true
-		summary.RuntimePath = filepath.Join(path, runtimeFilename)
-		if len(source.validationErrors) > 0 {
-			summary.Status = Invalid
-			summaries = append(summaries, summary)
-			continue
-		}
-		runtimePath, found := runtimeFiles[runtimeFilename]
-		if !found {
-			summaries = append(summaries, summary)
-			continue
-		}
-		runtimeContent, err := readText(runtimePath)
-		if err != nil {
-			return Agent{}, err
-		}
-		summary.Registration = Registered
-		summary.RuntimeContent = runtimeContent
-		summary.Status = Stale
-		if summary.SourceContent == runtimeContent {
-			summary.Status = Synced
-		}
-		summaries = append(summaries, summary)
-	}
-	var extraFilenames []string
-	for filename := range runtimeFiles {
-		if !knownRuntimeFiles[filename] {
-			extraFilenames = append(extraFilenames, filename)
-		}
-	}
-	sort.Strings(extraFilenames)
-	for _, filename := range extraFilenames {
-		content, err := readText(runtimeFiles[filename])
-		if err != nil {
-			return Agent{}, err
-		}
-		summaries = append(summaries, InstructionSummary{
-			Filename:       filename,
-			Heading:        strings.TrimSuffix(filename, filepath.Ext(filename)),
-			Registration:   Custom,
-			Status:         NoStatus,
-			RuntimePath:    runtimeFiles[filename],
-			RuntimeContent: content,
-		})
-	}
-	return Agent{
-		Name:      target.Name,
-		Installed: isInstalled(target.Name),
-		Mode:      CursorRules,
-		Instruction: Instruction{
-			Path:   path,
-			Exists: exists,
-		},
-		Summaries:         summaries,
-		SectionCount:      len(runtimeFiles),
-		StaleSectionCount: countStale(summaries),
-	}, nil
-}
-
 func sourceSummary(source sourceInstruction) InstructionSummary {
 	return InstructionSummary{
+		SourceName:       source.sourceName,
 		Filename:         source.filename,
 		Heading:          source.title,
 		Description:      source.description,
@@ -565,7 +454,7 @@ func readLinkPath(section InstructionSection) (string, error) {
 func renderIndexEntry(source sourceInstruction) string {
 	title := escapeLinkLabel(source.title)
 	path := (&url.URL{Path: filepath.ToSlash(source.path)}).EscapedPath()
-	return "# " + source.title + "\n\n" + source.description + "\n\nRead [" + title + "](" + path + ")."
+	return "# " + source.title + "\n\n" + source.description + "\nRead [" + title + "](" + path + ")."
 }
 
 func escapeLinkLabel(value string) string {
@@ -591,14 +480,7 @@ func SyncInstruction(target Agent, instruction InstructionSummary, overwrite boo
 	if instruction.Registration == Registered && !overwrite {
 		return fmt.Errorf("Instruction is already registered: %s", instruction.Heading)
 	}
-	switch target.Mode {
-	case IndexFile:
-		return syncIndexInstruction(target, instruction)
-	case CursorRules:
-		return syncCursorInstruction(target, instruction)
-	default:
-		return fmt.Errorf("unsupported Instruction sync mode: %s", target.Mode)
-	}
+	return syncIndexInstruction(target, instruction)
 }
 
 func syncIndexInstruction(target Agent, instruction InstructionSummary) error {
@@ -622,38 +504,17 @@ func syncIndexInstruction(target Agent, instruction InstructionSummary) error {
 	return writeManagedIndex(target, block, selected)
 }
 
-func syncCursorInstruction(target Agent, instruction InstructionSummary) error {
-	if err := os.MkdirAll(target.Instruction.Path, 0o755); err != nil {
-		return fmt.Errorf("create Cursor rules directory %s: %w", target.Instruction.Path, err)
-	}
-	runtimePath := cursorRuntimePath(target, instruction)
-	if err := os.WriteFile(runtimePath, []byte(instruction.SourceContent), 0o644); err != nil {
-		return fmt.Errorf("write Cursor rule %s: %w", runtimePath, err)
-	}
-	return nil
-}
-
 func DeleteInstruction(target Agent, instruction InstructionSummary) error {
 	if instruction.Registration != Registered && instruction.Registration != Custom {
 		return fmt.Errorf("Instruction is not registered: %s", instruction.Heading)
 	}
 	if instruction.Registration == Custom {
-		if target.Mode == CursorRules {
-			return removeFile(instruction.RuntimePath)
-		}
 		if instruction.Managed {
 			return deleteManagedIndexInstruction(target, instruction)
 		}
 		return deleteCustomIndexSection(target.Instruction.Path, instruction.Heading)
 	}
-	switch target.Mode {
-	case CursorRules:
-		return removeFile(cursorRuntimePath(target, instruction))
-	case IndexFile:
-		return deleteManagedIndexInstruction(target, instruction)
-	default:
-		return fmt.Errorf("unsupported Instruction sync mode: %s", target.Mode)
-	}
+	return deleteManagedIndexInstruction(target, instruction)
 }
 
 func writeManagedIndex(target Agent, block managedBlock, selected map[string]bool) error {
@@ -777,21 +638,6 @@ func deleteSectionContent(content, heading string) (string, bool) {
 	return content, false
 }
 
-func cursorRuntimePath(target Agent, instruction InstructionSummary) string {
-	if instruction.RuntimePath != "" {
-		return instruction.RuntimePath
-	}
-	filename := strings.TrimSuffix(instruction.Filename, filepath.Ext(instruction.Filename)) + ".mdc"
-	return filepath.Join(target.Instruction.Path, filename)
-}
-
-func removeFile(path string) error {
-	if err := os.Remove(path); err != nil {
-		return fmt.Errorf("delete Instruction %s: %w", path, err)
-	}
-	return nil
-}
-
 func normalize(content string) string {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(strings.TrimSpace(content), "\n")
@@ -875,24 +721,4 @@ func DeleteSection(path, heading string) error {
 		return fmt.Errorf("delete InstructionSection %s from %s: %w", heading, path, err)
 	}
 	return nil
-}
-
-func isInstalled(name string) bool {
-	command := map[string]string{
-		"Claude":   "claude",
-		"Codex":    "codex",
-		"Gemini":   "gemini",
-		"OpenCode": "opencode",
-		"Pi.dev":   "pi",
-		"Cursor":   "cursor",
-	}[name]
-	if command == "" {
-		return false
-	}
-	for _, directory := range filepath.SplitList(os.Getenv("PATH")) {
-		if info, err := os.Stat(filepath.Join(directory, command)); err == nil && !info.IsDir() {
-			return true
-		}
-	}
-	return false
 }
