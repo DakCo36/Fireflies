@@ -56,16 +56,8 @@ const (
 	usageTab
 )
 
-type skillSource int
-
-const (
-	localSkills skillSource = iota
-	upstreamSkills
-)
-
 type uiState struct {
 	PrimaryTab string `json:"primary_tab"`
-	SkillsTab  string `json:"skills_tab"`
 }
 
 type Model struct {
@@ -74,12 +66,10 @@ type Model struct {
 	activeTab      primaryTab
 	detailOpen     bool
 	detailTab      detailTab
-	skillSource    skillSource
 	agentRow       int
 	instructionRow int
-	localRow       int
-	localColumn    int
-	upstreamRow    int
+	skillRow       int
+	skillColumn    int
 	confirmQuit    bool
 	confirmAction  string
 	confirmMessage string
@@ -171,11 +161,6 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				model.activeTab = (model.activeTab + 1) % 2
 				model.persistState()
 			}
-		case "shift+tab", "backtab":
-			if model.activeTab == skillsTab && !model.detailOpen {
-				model.skillSource = (model.skillSource + 1) % 2
-				model.persistState()
-			}
 		case "down", "j":
 			model.moveDown()
 		case "up", "k":
@@ -206,8 +191,6 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "v":
 			model.openSelectedContent()
-		case "u":
-			model.openUpstreamLocalDiff()
 		}
 	}
 	return model, nil
@@ -327,17 +310,12 @@ func (model *Model) renderAgent() string {
 	}
 	columns := []table.Column{
 		{Title: "Agent", Width: 12},
-		{Title: "Installed", Width: 11},
 		{Title: "Instruction Path", Width: 32},
 		{Title: "Sections", Width: 10},
 		{Title: "Status", Width: 14},
 	}
 	rows := make([]table.Row, 0, len(model.agency.Agents.Items))
 	for _, agent := range model.agency.Agents.Items {
-		installed := "No"
-		if agent.Installed {
-			installed = "Yes"
-		}
 		sectionCount := ""
 		status := ""
 		instructionIndicator := instructionAbsent
@@ -351,7 +329,6 @@ func (model *Model) renderAgent() string {
 		}
 		rows = append(rows, table.Row{
 			agent.Name,
-			installed,
 			instructionIndicator + " " + displayPath(agent.Instruction.Path),
 			sectionCount,
 			status,
@@ -375,8 +352,9 @@ func (model *Model) renderAgentDetail() string {
 	instructionWidth := columns[0].Width
 	rows := make([]table.Row, 0, len(selected.Summaries))
 	for _, instruction := range selected.Summaries {
+		name := instructionDisplayName(instruction)
 		heading := ansi.Truncate(
-			instruction.Heading,
+			name,
 			max(len(instructionTruncationTail), instructionWidth-instructionTextPadding),
 			instructionTruncationTail,
 		)
@@ -411,38 +389,27 @@ func displayInstructionStatus(instruction agent.InstructionSummary) string {
 func instructionColumnWidth(instructions []agent.InstructionSummary, terminalWidth int) int {
 	width := instructionMinimumWidth
 	for _, instruction := range instructions {
-		width = max(width, lipgloss.Width(instruction.Heading)+instructionTextPadding)
+		width = max(width, lipgloss.Width(instructionDisplayName(instruction))+instructionTextPadding)
 	}
 	available := max(instructionTruncatedWidth, terminalWidth-instructionStatusWidth-instructionTableOverhead)
 	return min(width, available)
 }
 
+func instructionDisplayName(instruction agent.InstructionSummary) string {
+	if instruction.SourceName == "" {
+		return instruction.Heading
+	}
+	return instruction.SourceName + ":" + instruction.Heading
+}
+
 func (model *Model) renderSkills() string {
-	activeStyle := lipgloss.NewStyle().Bold(true).Underline(true)
-	localLabel := "Local"
-	upstreamLabel := "Upstream"
-	if model.skillSource == localSkills {
-		localLabel = activeStyle.Render(localLabel)
-	} else {
-		upstreamLabel = activeStyle.Render(upstreamLabel)
-	}
-	tabs := localLabel + "  " + upstreamLabel
-	if model.skillSource == localSkills {
-		headers, rows, err := model.agency.Skills.LocalRows()
-		if err != nil {
-			return tabs + "\nfailed to build local rows"
-		}
-		columns := makeColumns(headers, model.width)
-		title := fmt.Sprintf("Local — %d source skills", len(model.agency.Skills.Source().Skills))
-		return tabs + "\n" + renderSkillRows(title, columns, rows, model.localRow, model.localColumn, true, model.width, model.height-3)
-	}
-	headers, rows, err := model.agency.Skills.UpstreamRows()
+	headers, rows, err := model.agency.Skills.Rows()
 	if err != nil {
-		return tabs + "\nfailed to build upstream rows"
+		return "failed to build skill rows"
 	}
 	columns := makeColumns(headers, model.width)
-	title := fmt.Sprintf("Upstream — %d sources", len(model.agency.Skills.UpstreamSources()))
-	return tabs + "\n" + renderSkillRows(title, columns, rows, model.upstreamRow, 0, false, model.width, model.height-3)
+	title := fmt.Sprintf("Skills — %d sources", len(model.agency.Skills.Sources()))
+	return renderSkillRows(title, columns, rows, model.skillRow, model.skillColumn, true, model.width, model.height-2)
 }
 
 func renderSkillRows(
@@ -492,10 +459,12 @@ func skillStatusStyle(status string) lipgloss.Style {
 		return lipgloss.NewStyle().Foreground(lipgloss.Green)
 	case "missing":
 		return lipgloss.NewStyle().Foreground(lipgloss.Yellow)
-	case "stale":
+	case "overwrite":
 		return lipgloss.NewStyle().Foreground(lipgloss.Magenta)
 	case "extra":
 		return lipgloss.NewStyle().Foreground(lipgloss.Blue)
+	case "invalid":
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
 	default:
 		return lipgloss.NewStyle()
 	}
@@ -507,9 +476,7 @@ func makeColumns(headers []string, width int) []table.Column {
 	for index, header := range headers {
 		columnWidth := 10
 		if index == 0 {
-			columnWidth = 16
-		} else if index == 1 {
-			columnWidth = max(20, remaining-16-10*max(1, len(headers)-2))
+			columnWidth = max(20, remaining-10*max(1, len(headers)-1))
 		}
 		columns[index] = table.Column{Title: header, Width: columnWidth}
 	}
@@ -571,25 +538,12 @@ func (model *Model) selectedAgentExists() bool {
 }
 
 func (model *Model) openSkillsAction() {
-	if model.skillSource == upstreamSkills {
-		_, rows, err := model.agency.Skills.UpstreamRows()
-		if err != nil || model.upstreamRow >= len(rows) {
-			return
-		}
-		model.actionOpen = true
-		model.actionTitle = rows[model.upstreamRow].Skill + " upstream"
-		model.actionChoices = []string{"copy to local", "diff local", "view source", "cancel"}
-		model.actionIndex = 0
-		model.actionRow = rows[model.upstreamRow]
-		model.actionTarget = ""
+	headers, rows, err := model.agency.Skills.Rows()
+	if err != nil || model.skillRow >= len(rows) {
 		return
 	}
-	headers, rows, err := model.agency.Skills.LocalRows()
-	if err != nil || model.localRow >= len(rows) {
-		return
-	}
-	row := rows[model.localRow]
-	if model.localColumn < 2 {
+	row := rows[model.skillRow]
+	if model.skillColumn < 1 {
 		path := row.SourcePath
 		if path == "" {
 			for _, target := range model.agency.Skills.Targets() {
@@ -602,22 +556,26 @@ func (model *Model) openSkillsAction() {
 		model.openSkillPager(path, row.Skill)
 		return
 	}
-	if model.localColumn >= len(headers) {
+	if model.skillColumn >= len(headers) {
 		return
 	}
-	status := row.Cells[model.localColumn]
+	status := row.Cells[model.skillColumn]
 	choices := []string{"view runtime", "delete", "cancel"}
 	if status == "missing" {
 		choices = []string{"copy", "view source", "cancel"}
-	} else if row.SourcePath != "" {
+	} else if status == "invalid" {
+		choices = []string{"view source", "cancel"}
+	} else if status == "overwrite" {
 		choices = []string{"overwrite", "view runtime", "diff", "view source", "delete", "cancel"}
+	} else if status == "ok" {
+		choices = []string{"view runtime", "diff", "view source", "delete", "cancel"}
 	}
 	model.actionOpen = true
 	model.actionTitle = status + " skill"
 	model.actionChoices = choices
 	model.actionIndex = 0
 	model.actionRow = row
-	model.actionTarget = headers[model.localColumn]
+	model.actionTarget = headers[model.skillColumn]
 }
 
 func (model *Model) handleActionKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -651,15 +609,10 @@ func (model *Model) executeAction(choice string) {
 			destination = model.actionRow.Skill
 		}
 		model.confirmAction = choice
-		model.confirmMessage = choice + " " + destination + "?"
-	case "copy to local":
-		destination := model.agency.Skills.LocalUpstreamCopyPath(model.actionRow.Skill)
-		if _, err := os.Lstat(destination); err == nil {
-			model.confirmAction = "copy upstream"
-			model.confirmMessage = "overwrite local skill at " + destination + "?"
+		if choice == "overwrite" {
+			model.confirmMessage = "Overwrite " + model.actionTarget + ":" + model.actionRow.Skill + " with " + model.actionRow.DisplayName + "?"
 		} else {
-			_, _ = model.agency.Skills.CopyUpstream(model.actionRow, false)
-			model.clampSelections()
+			model.confirmMessage = "delete " + destination + "?"
 		}
 	case "diff":
 		model.openSkillDiff(
@@ -667,20 +620,12 @@ func (model *Model) executeAction(choice string) {
 			model.actionRow.TargetPaths[model.actionTarget],
 			model.actionRow.Skill+" diff",
 		)
-	case "diff local":
-		model.openSkillDiff(
-			model.actionRow.SourcePath,
-			model.agency.Skills.LocalUpstreamCopyPath(model.actionRow.Skill),
-			model.actionRow.Skill+" upstream/local diff",
-		)
 	case "view source", "view runtime":
 		path := model.actionRow.SourcePath
 		title := "source"
 		if choice == "view runtime" {
 			path = model.actionRow.TargetPaths[model.actionTarget]
 			title = "runtime"
-		} else if model.actionRow.Origin == "upstream" {
-			title = "upstream source"
 		}
 		model.openSkillPager(path, title)
 	}
@@ -738,8 +683,6 @@ func (model *Model) executeConfirmedAction(action string) {
 		_, _ = model.agency.Skills.Copy(model.actionRow, model.actionTarget, true)
 	case "delete":
 		_, _ = model.agency.Skills.Delete(model.actionRow, model.actionTarget)
-	case "copy upstream":
-		_, _ = model.agency.Skills.CopyUpstream(model.actionRow, true)
 	}
 	model.clampSelections()
 }
@@ -751,21 +694,14 @@ func (model *Model) openSelectedContent() {
 		}
 		return
 	}
-	if model.skillSource == upstreamSkills {
-		_, rows, err := model.agency.Skills.UpstreamRows()
-		if err == nil && model.upstreamRow < len(rows) {
-			model.openSkillPager(rows[model.upstreamRow].SourcePath, rows[model.upstreamRow].Skill)
-		}
+	headers, rows, err := model.agency.Skills.Rows()
+	if err != nil || model.skillRow >= len(rows) {
 		return
 	}
-	headers, rows, err := model.agency.Skills.LocalRows()
-	if err != nil || model.localRow >= len(rows) {
-		return
-	}
-	row := rows[model.localRow]
+	row := rows[model.skillRow]
 	path := row.SourcePath
-	if model.localColumn >= 2 && model.localColumn < len(headers) {
-		if runtime := row.TargetPaths[headers[model.localColumn]]; runtime != "" {
+	if model.skillColumn >= 1 && model.skillColumn < len(headers) {
+		if runtime := row.TargetPaths[headers[model.skillColumn]]; runtime != "" {
 			path = runtime
 		}
 	}
@@ -894,36 +830,6 @@ func renderUnifiedInstructionDiff(instruction agent.InstructionSummary) string {
 	return strings.Join(lines, "\n")
 }
 
-func (model *Model) openUpstreamLocalDiff() {
-	if model.activeTab != skillsTab {
-		return
-	}
-	var row skills.TableRow
-	if model.skillSource == upstreamSkills {
-		_, rows, err := model.agency.Skills.UpstreamRows()
-		if err != nil || model.upstreamRow >= len(rows) {
-			return
-		}
-		row = rows[model.upstreamRow]
-	} else {
-		_, rows, err := model.agency.Skills.LocalRows()
-		if err != nil || model.localRow >= len(rows) {
-			return
-		}
-		row = rows[model.localRow]
-		upstream, found := model.agency.Skills.UpstreamSkillPath(row.Skill)
-		if !found {
-			return
-		}
-		row.SourcePath = upstream
-	}
-	model.openSkillDiff(
-		row.SourcePath,
-		model.agency.Skills.LocalUpstreamCopyPath(row.Skill),
-		row.Skill+" upstream/local diff",
-	)
-}
-
 func (model *Model) openSkillDiff(leftDirectory, rightDirectory, title string) {
 	left, err := readLines(filepath.Join(leftDirectory, "SKILL.md"))
 	if err != nil {
@@ -1009,16 +915,9 @@ func (model *Model) moveDown() {
 		}
 		return
 	}
-	if model.skillSource == localSkills {
-		_, rows, err := model.agency.Skills.LocalRows()
-		if err == nil {
-			model.localRow = nextIndex(model.localRow, len(rows))
-		}
-	} else {
-		_, rows, err := model.agency.Skills.UpstreamRows()
-		if err == nil {
-			model.upstreamRow = nextIndex(model.upstreamRow, len(rows))
-		}
+	_, rows, err := model.agency.Skills.Rows()
+	if err == nil {
+		model.skillRow = nextIndex(model.skillRow, len(rows))
 	}
 }
 
@@ -1031,26 +930,22 @@ func (model *Model) moveUp() {
 		}
 		return
 	}
-	if model.skillSource == localSkills {
-		model.localRow = max(0, model.localRow-1)
-	} else {
-		model.upstreamRow = max(0, model.upstreamRow-1)
-	}
+	model.skillRow = max(0, model.skillRow-1)
 }
 
 func (model *Model) moveRight() {
-	if model.activeTab != skillsTab || model.skillSource != localSkills {
+	if model.activeTab != skillsTab {
 		return
 	}
-	headers, _, err := model.agency.Skills.LocalRows()
+	headers, _, err := model.agency.Skills.Rows()
 	if err == nil {
-		model.localColumn = nextIndex(model.localColumn, len(headers))
+		model.skillColumn = nextIndex(model.skillColumn, len(headers))
 	}
 }
 
 func (model *Model) moveLeft() {
-	if model.activeTab == skillsTab && model.skillSource == localSkills {
-		model.localColumn = max(0, model.localColumn-1)
+	if model.activeTab == skillsTab {
+		model.skillColumn = max(0, model.skillColumn-1)
 	}
 }
 
@@ -1059,12 +954,9 @@ func (model *Model) clampSelections() {
 	if selected := model.selectedAgent(); selected != nil {
 		model.instructionRow = clampIndex(model.instructionRow, len(selected.Summaries))
 	}
-	if headers, rows, err := model.agency.Skills.LocalRows(); err == nil {
-		model.localRow = clampIndex(model.localRow, len(rows))
-		model.localColumn = clampIndex(model.localColumn, len(headers))
-	}
-	if _, rows, err := model.agency.Skills.UpstreamRows(); err == nil {
-		model.upstreamRow = clampIndex(model.upstreamRow, len(rows))
+	if headers, rows, err := model.agency.Skills.Rows(); err == nil {
+		model.skillRow = clampIndex(model.skillRow, len(rows))
+		model.skillColumn = clampIndex(model.skillColumn, len(headers))
 	}
 }
 
@@ -1091,21 +983,15 @@ func (model *Model) restoreState() {
 	if state.PrimaryTab == "skills" {
 		model.activeTab = skillsTab
 	}
-	if state.SkillsTab == "upstream" {
-		model.skillSource = upstreamSkills
-	}
 }
 
 func (model *Model) persistState() {
 	if model.statePath == "" {
 		return
 	}
-	state := uiState{PrimaryTab: "agent", SkillsTab: "local"}
+	state := uiState{PrimaryTab: "agent"}
 	if model.activeTab == skillsTab {
 		state.PrimaryTab = "skills"
-	}
-	if model.skillSource == upstreamSkills {
-		state.SkillsTab = "upstream"
 	}
 	content, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {

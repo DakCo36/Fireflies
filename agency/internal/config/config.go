@@ -1,190 +1,236 @@
 package config
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+
+	"go.yaml.in/yaml/v3"
 )
 
-const homeEnvironment = "AGENCY_HOME"
-
-type Options struct {
-	Home                 string
-	SkillSource          string
-	UpstreamSkillSources []NamedPath
-	NoUpstream           bool
-	InstructionSource    string
-	SkillTargets         []NamedPath
-	Agents               []NamedPath
-	CursorRulesTargets   []NamedPath
-	IncludeCodexSystem   bool
-	UseFrontmatterName   bool
-}
+var sourceNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 type NamedPath struct {
 	Name string
 	Path string
 }
 
+type Agent struct {
+	ID              string
+	Name            string
+	SkillPath       string
+	InstructionPath string
+}
+
 type Config struct {
-	SkillSource          string
-	UpstreamSkillSources []NamedPath
-	SkillTargets         []NamedPath
-	InstructionSource    string
-	Agents               []NamedPath
-	CursorRulesTargets   []NamedPath
-	UseFrontmatterName   bool
+	InstructionSources []NamedPath
+	SkillSources       []NamedPath
+	Agents             []Agent
 }
 
-func ParseNamedPath(value string) (NamedPath, error) {
-	name, path, found := strings.Cut(value, "=")
-	if !found {
-		return NamedPath{}, errors.New("target must use NAME=PATH format")
-	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return NamedPath{}, errors.New("target name cannot be empty")
-	}
-	return NamedPath{Name: name, Path: path}, nil
+type fileConfig struct {
+	Instructions []sourceConfig `yaml:"instructions"`
+	Skills       []sourceConfig `yaml:"skills"`
+	Agents       []string       `yaml:"agents"`
 }
 
-func Resolve(options Options) (Config, error) {
-	home := options.Home
-	if home == "" {
-		home = os.Getenv(homeEnvironment)
-	}
-	requiresHome := options.SkillSource == "" || options.InstructionSource == "" ||
-		(!options.NoUpstream && len(options.UpstreamSkillSources) == 0)
-	if home == "" && requiresHome {
-		return Config{}, errors.New("--home or $AGENCY_HOME is required when source paths are not provided")
-	}
+type sourceConfig struct {
+	Name string `yaml:"name"`
+	Path string `yaml:"path"`
+}
 
-	var err error
-	if home != "" {
-		home, err = ExpandPath(home)
-		if err != nil {
-			return Config{}, err
-		}
+type agentDefinition struct {
+	name            string
+	skillPath       string
+	instructionPath string
+}
+
+var supportedAgents = map[string]agentDefinition{
+	"claude": {
+		name:            "Claude",
+		skillPath:       ".claude/skills",
+		instructionPath: ".claude/CLAUDE.md",
+	},
+	"codex": {
+		name:            "Codex",
+		skillPath:       ".codex/skills",
+		instructionPath: ".codex/AGENTS.md",
+	},
+	"gemini": {
+		name:            "Gemini",
+		skillPath:       ".gemini/skills",
+		instructionPath: ".gemini/GEMINI.md",
+	},
+	"opencode": {
+		name:            "OpenCode",
+		skillPath:       ".config/opencode/skills",
+		instructionPath: ".config/opencode/AGENTS.md",
+	},
+	"pi": {
+		name:            "Pi",
+		skillPath:       ".pi/agent/skills",
+		instructionPath: ".pi/agent/AGENTS.md",
+	},
+}
+
+func DefaultPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve user home: %w", err)
 	}
-	skillSource := options.SkillSource
-	if skillSource == "" {
-		skillSource = appendPath(home, "Skills")
-	} else if skillSource, err = ExpandPath(skillSource); err != nil {
-		return Config{}, err
+	return filepath.Join(home, ".agency.yaml"), nil
+}
+
+func Load(path string) (Config, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return Config{}, fmt.Errorf("resolve user home: %w", err)
 	}
-	instructionSource := options.InstructionSource
-	if instructionSource == "" {
-		instructionSource = appendPath(home, "Instructions")
-	} else if instructionSource, err = ExpandPath(instructionSource); err != nil {
-		return Config{}, err
-	}
-	userHome, err := os.UserHomeDir()
+	configurationPath, err := expandConfigurationPath(path, home)
 	if err != nil {
 		return Config{}, err
 	}
-	var upstreamSkillSources []NamedPath
-	if options.NoUpstream {
-		upstreamSkillSources = nil
-	} else if len(options.UpstreamSkillSources) == 0 {
-		upstreamSkillSources = []NamedPath{{
-			Name: "matt-pocock",
-			Path: appendPath(home, "Upstream", "matt-pocock-skills"),
-		}}
-	} else if upstreamSkillSources, err = expandNamedPaths(options.UpstreamSkillSources); err != nil {
-		return Config{}, err
+	content, err := os.ReadFile(configurationPath)
+	if err != nil {
+		return Config{}, fmt.Errorf("load configuration %s: %w", configurationPath, err)
 	}
 
-	skillTargets := options.SkillTargets
-	if len(skillTargets) == 0 {
-		skillTargets = []NamedPath{
-			{Name: "Claude", Path: filepath.Join(userHome, ".claude", "skills")},
-			{Name: "Codex", Path: filepath.Join(userHome, ".codex", "skills")},
-			{Name: "Gemini", Path: filepath.Join(userHome, ".gemini", "skills")},
-			{Name: "Agent", Path: filepath.Join(userHome, ".agents", "skills")},
-		}
-	} else if skillTargets, err = expandNamedPaths(skillTargets); err != nil {
-		return Config{}, err
+	var raw fileConfig
+	decoder := yaml.NewDecoder(bytes.NewReader(content))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&raw); err != nil {
+		return Config{}, fmt.Errorf("parse configuration %s: %w", configurationPath, err)
 	}
-	if options.IncludeCodexSystem {
-		skillTargets = append(skillTargets, NamedPath{
-			Name: "Codex System",
-			Path: filepath.Join(userHome, ".codex", "skills", ".system"),
-		})
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return Config{}, fmt.Errorf("parse configuration %s: multiple YAML documents are not supported", configurationPath)
+		}
+		return Config{}, fmt.Errorf("parse configuration %s: %w", configurationPath, err)
 	}
 
-	agents := options.Agents
-	if len(agents) == 0 {
-		agents = []NamedPath{
-			{Name: "Claude", Path: filepath.Join(userHome, ".claude", "CLAUDE.md")},
-			{Name: "Codex", Path: filepath.Join(userHome, ".codex", "AGENTS.md")},
-			{Name: "Gemini", Path: filepath.Join(userHome, ".gemini", "GEMINI.md")},
-			{Name: "OpenCode", Path: filepath.Join(userHome, ".config", "opencode", "AGENTS.md")},
-			{Name: "Pi.dev", Path: filepath.Join(userHome, ".pi", "agent", "AGENTS.md")},
-		}
-	} else if agents, err = expandNamedPaths(agents); err != nil {
-		return Config{}, err
-	}
-	cursorRulesTargets, err := expandNamedPaths(options.CursorRulesTargets)
+	instructions, err := resolveSources("instructions", raw.Instructions, home)
 	if err != nil {
 		return Config{}, err
 	}
-
+	skills, err := resolveSources("skills", raw.Skills, home)
+	if err != nil {
+		return Config{}, err
+	}
+	agents, err := resolveAgents(raw.Agents, home)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
-		SkillSource:          skillSource,
-		UpstreamSkillSources: upstreamSkillSources,
-		SkillTargets:         skillTargets,
-		InstructionSource:    instructionSource,
-		Agents:               agents,
-		CursorRulesTargets:   cursorRulesTargets,
-		UseFrontmatterName:   options.UseFrontmatterName,
+		InstructionSources: instructions,
+		SkillSources:       skills,
+		Agents:             agents,
 	}, nil
 }
 
-func expandNamedPaths(paths []NamedPath) ([]NamedPath, error) {
-	expanded := make([]NamedPath, 0, len(paths))
-	for _, namedPath := range paths {
-		path, err := ExpandPath(namedPath.Path)
-		if err != nil {
-			return nil, err
-		}
-		expanded = append(expanded, NamedPath{Name: namedPath.Name, Path: path})
+func expandConfigurationPath(path, home string) (string, error) {
+	if path == "" {
+		return filepath.Join(home, ".agency.yaml"), nil
 	}
-	return expanded, nil
-}
-
-func ExpandPath(path string) (string, error) {
-	if path == "~" || strings.HasPrefix(path, "~/") {
-		userHome, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		if path == "~" {
-			return userHome, nil
-		}
-		return filepath.Join(userHome, strings.TrimPrefix(path, "~/")), nil
+	if path == "~" {
+		return home, nil
+	}
+	if strings.HasPrefix(path, "~/") {
+		return filepath.Join(home, strings.TrimPrefix(path, "~/")), nil
 	}
 	if filepath.IsAbs(path) {
-		return path, nil
+		return filepath.Clean(path), nil
 	}
-	workingDirectory, err := os.Getwd()
+	absolute, err := filepath.Abs(path)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("resolve configuration path %s: %w", path, err)
 	}
-	if path == "" {
-		return workingDirectory, nil
-	}
-	return workingDirectory + string(filepath.Separator) + path, nil
+	return absolute, nil
 }
 
-func appendPath(base string, elements ...string) string {
-	path := base
-	for _, element := range elements {
-		if path == "" || strings.HasSuffix(path, string(filepath.Separator)) {
-			path += element
-		} else {
-			path += string(filepath.Separator) + element
+func resolveSources(section string, raw []sourceConfig, home string) ([]NamedPath, error) {
+	sources := make([]NamedPath, 0, len(raw))
+	names := make(map[string]struct{}, len(raw))
+	for _, source := range raw {
+		if !sourceNamePattern.MatchString(source.Name) {
+			return nil, fmt.Errorf("%s: invalid source name %q", section, source.Name)
 		}
+		if _, found := names[source.Name]; found {
+			return nil, fmt.Errorf("%s: duplicate source name %q", section, source.Name)
+		}
+		names[source.Name] = struct{}{}
+		if source.Path == "" {
+			return nil, fmt.Errorf("%s source %q: path is required", section, source.Name)
+		}
+		path := expandSourcePath(source.Path, home)
+		metadata, err := os.Stat(path)
+		if err != nil {
+			return nil, fmt.Errorf("%s source directory %s: %w", section, path, err)
+		}
+		if !metadata.IsDir() {
+			return nil, fmt.Errorf("%s source directory %s: not a directory", section, path)
+		}
+		for _, existing := range sources {
+			if pathsOverlap(existing.Path, path) {
+				return nil, fmt.Errorf("%s: overlapping source paths %s and %s", section, existing.Path, path)
+			}
+		}
+		sources = append(sources, NamedPath{Name: source.Name, Path: path})
 	}
-	return path
+	return sources, nil
+}
+
+func expandSourcePath(path, home string) string {
+	if path == "~" {
+		return home
+	}
+	if strings.HasPrefix(path, "~/") {
+		return filepath.Clean(filepath.Join(home, strings.TrimPrefix(path, "~/")))
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	return filepath.Clean(filepath.Join(home, path))
+}
+
+func pathsOverlap(left, right string) bool {
+	return pathContains(left, right) || pathContains(right, left)
+}
+
+func pathContains(parent, child string) bool {
+	relative, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative))
+}
+
+func resolveAgents(raw []string, home string) ([]Agent, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("agents must contain at least one supported agent")
+	}
+	agents := make([]Agent, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, id := range raw {
+		definition, found := supportedAgents[id]
+		if !found {
+			return nil, fmt.Errorf("unsupported agent %q", id)
+		}
+		if _, found := seen[id]; found {
+			return nil, fmt.Errorf("duplicate agent %q", id)
+		}
+		seen[id] = struct{}{}
+		agents = append(agents, Agent{
+			ID:              id,
+			Name:            definition.name,
+			SkillPath:       filepath.Join(home, filepath.FromSlash(definition.skillPath)),
+			InstructionPath: filepath.Join(home, filepath.FromSlash(definition.instructionPath)),
+		})
+	}
+	return agents, nil
 }

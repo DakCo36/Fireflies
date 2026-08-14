@@ -3,206 +3,144 @@ package config_test
 import (
 	"os"
 	"path/filepath"
-	"reflect"
+	"strings"
 	"testing"
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 )
 
-func TestResolveExplicitHomeOverridesEnvironment(t *testing.T) {
-	environmentHome := t.TempDir()
-	explicitHome := t.TempDir()
-	t.Setenv("AGENCY_HOME", environmentHome)
-
-	resolved, err := config.Resolve(config.Options{
-		Home:       explicitHome,
-		NoUpstream: true,
-	})
-	if err != nil {
-		t.Fatalf("Resolve() error = %v", err)
-	}
-
-	want := filepath.Join(explicitHome, "Skills")
-	if resolved.SkillSource != want {
-		t.Fatalf("SkillSource = %q, want %q", resolved.SkillSource, want)
-	}
-}
-
-func TestParseNamedPath(t *testing.T) {
-	parsed, err := config.ParseNamedPath("Codex=/tmp/codex")
-	if err != nil {
-		t.Fatalf("ParseNamedPath() error = %v", err)
-	}
-
-	if parsed.Name != "Codex" || parsed.Path != "/tmp/codex" {
-		t.Fatalf("ParseNamedPath() = %#v", parsed)
-	}
-}
-
-func TestResolveExplicitSourcesWithoutHome(t *testing.T) {
-	workingDirectory := t.TempDir()
-	skillSource := filepath.Join(workingDirectory, "skills")
-	instructionSource := filepath.Join(workingDirectory, "instructions")
-
-	resolved, err := config.Resolve(config.Options{
-		SkillSource:       skillSource,
-		InstructionSource: instructionSource,
-		NoUpstream:        true,
-	})
-	if err != nil {
-		t.Fatalf("Resolve() error = %v", err)
-	}
-
-	if resolved.SkillSource != skillSource {
-		t.Fatalf("SkillSource = %q, want %q", resolved.SkillSource, skillSource)
-	}
-	if resolved.InstructionSource != instructionSource {
-		t.Fatalf("InstructionSource = %q, want %q", resolved.InstructionSource, instructionSource)
-	}
-}
-
-func TestResolvePreservesRelativePathComponents(t *testing.T) {
-	workingDirectory, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	configuration, err := config.Resolve(config.Options{
-		SkillSource:       "./fixtures/../Skills",
-		InstructionSource: "./Instructions",
-		NoUpstream:        true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := workingDirectory + string(filepath.Separator) + "./fixtures/../Skills"
-	if configuration.SkillSource != want {
-		t.Fatalf("SkillSource = %q, want %q", configuration.SkillSource, want)
-	}
-}
-
-func TestResolveDefaultPathsAndOrder(t *testing.T) {
+func TestLoadReadsStrictConfigurationAndResolvesRuntimePaths(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
+	instructions := filepath.Join(home, "Instructions")
+	skills := filepath.Join(home, "Skills")
+	mustMkdir(t, instructions)
+	mustMkdir(t, skills)
+	path := writeConfig(t, home, `
+instructions:
+  - name: workspace
+    path: Instructions
+skills:
+  - name: personal
+    path: ~/Skills
+agents:
+  - claude
+  - codex
+  - gemini
+  - opencode
+  - pi
+`)
 
-	resolved, err := config.Resolve(config.Options{Home: home})
+	loaded, err := config.Load(path)
 	if err != nil {
-		t.Fatalf("Resolve() error = %v", err)
+		t.Fatalf("Load() error = %v", err)
 	}
-
-	if got := names(resolved.UpstreamSkillSources); !reflect.DeepEqual(got, []string{"matt-pocock"}) {
-		t.Fatalf("upstream names = %v", got)
+	if got := loaded.InstructionSources[0].Path; got != instructions {
+		t.Fatalf("instruction path = %q, want %q", got, instructions)
 	}
-	if got := names(resolved.SkillTargets); !reflect.DeepEqual(got, []string{"Claude", "Codex", "Gemini", "Agent"}) {
-		t.Fatalf("skill target names = %v", got)
+	if got := loaded.SkillSources[0].Path; got != skills {
+		t.Fatalf("skill path = %q, want %q", got, skills)
 	}
-	if got := names(resolved.Agents); !reflect.DeepEqual(got, []string{"Claude", "Codex", "Gemini", "OpenCode", "Pi.dev"}) {
-		t.Fatalf("agent names = %v", got)
+	want := []struct {
+		id, skillPath, instructionPath string
+	}{
+		{"claude", ".claude/skills", ".claude/CLAUDE.md"},
+		{"codex", ".codex/skills", ".codex/AGENTS.md"},
+		{"gemini", ".gemini/skills", ".gemini/GEMINI.md"},
+		{"opencode", ".config/opencode/skills", ".config/opencode/AGENTS.md"},
+		{"pi", ".pi/agent/skills", ".pi/agent/AGENTS.md"},
 	}
-	if resolved.UpstreamSkillSources[0].Path != filepath.Join(home, "Upstream", "matt-pocock-skills") {
-		t.Fatalf("upstream path = %q", resolved.UpstreamSkillSources[0].Path)
+	for index, agent := range loaded.Agents {
+		if agent.ID != want[index].id {
+			t.Fatalf("agent ID = %q, want %q", agent.ID, want[index].id)
+		}
+		if agent.SkillPath != filepath.Join(home, filepath.FromSlash(want[index].skillPath)) {
+			t.Fatalf("agent skill path = %q", agent.SkillPath)
+		}
+		if agent.InstructionPath != filepath.Join(home, filepath.FromSlash(want[index].instructionPath)) {
+			t.Fatalf("agent instruction path = %q", agent.InstructionPath)
+		}
 	}
 }
 
-func TestResolveDisablesUpstreamSources(t *testing.T) {
-	resolved, err := config.Resolve(config.Options{
-		Home:       t.TempDir(),
-		NoUpstream: true,
-	})
-	if err != nil {
-		t.Fatalf("Resolve() error = %v", err)
-	}
+func TestLoadAllowsEmptySourceLists(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := writeConfig(t, home, "instructions: []\nskills: []\nagents: [codex]\n")
 
-	if len(resolved.UpstreamSkillSources) != 0 {
-		t.Fatalf("UpstreamSkillSources = %v, want none", resolved.UpstreamSkillSources)
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(loaded.InstructionSources) != 0 || len(loaded.SkillSources) != 0 {
+		t.Fatalf("sources = %#v, %#v", loaded.InstructionSources, loaded.SkillSources)
 	}
 }
 
-func TestResolveUsesCustomNamedPaths(t *testing.T) {
-	root := t.TempDir()
-	resolved, err := config.Resolve(config.Options{
-		SkillSource:       filepath.Join(root, "skills"),
-		InstructionSource: filepath.Join(root, "instructions"),
-		UpstreamSkillSources: []config.NamedPath{{
-			Name: "Upstream",
-			Path: filepath.Join(root, "upstream"),
-		}},
-		SkillTargets: []config.NamedPath{{
-			Name: "Runtime",
-			Path: filepath.Join(root, "runtime"),
-		}},
-		Agents: []config.NamedPath{{
-			Name: "Test",
-			Path: filepath.Join(root, "AGENTS.md"),
-		}},
-		CursorRulesTargets: []config.NamedPath{{
-			Name: "Project Cursor",
-			Path: filepath.Join(root, "project", ".cursor", "rules"),
-		}},
-	})
-	if err != nil {
-		t.Fatalf("Resolve() error = %v", err)
+func TestLoadRejectsInvalidConfiguration(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	mustMkdir(t, filepath.Join(home, "source"))
+	mustMkdir(t, filepath.Join(home, "source", "nested"))
+
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{name: "unknown field", content: "skill: []\nagents: [codex]\n", want: "field skill not found"},
+		{name: "missing agents", content: "skills: []\n", want: "agents must contain"},
+		{name: "empty agents", content: "agents: []\n", want: "agents must contain"},
+		{name: "unknown agent", content: "agents: [cursor]\n", want: "unsupported agent"},
+		{name: "duplicate agent", content: "agents: [codex, codex]\n", want: "duplicate agent"},
+		{name: "unsafe source name", content: "skills:\n  - name: 'bad:name'\n    path: source\nagents: [codex]\n", want: "invalid source name"},
+		{name: "duplicate source name", content: "skills:\n  - name: same\n    path: source\n  - name: same\n    path: source/nested\nagents: [codex]\n", want: "duplicate source name"},
+		{name: "overlapping source path", content: "skills:\n  - name: parent\n    path: source\n  - name: child\n    path: source/nested\nagents: [codex]\n", want: "overlapping source paths"},
+		{name: "missing source", content: "instructions:\n  - name: missing\n    path: absent\nagents: [codex]\n", want: "source directory"},
 	}
 
-	if got := names(resolved.UpstreamSkillSources); !reflect.DeepEqual(got, []string{"Upstream"}) {
-		t.Fatalf("upstream names = %v", got)
-	}
-	if got := names(resolved.SkillTargets); !reflect.DeepEqual(got, []string{"Runtime"}) {
-		t.Fatalf("skill target names = %v", got)
-	}
-	if got := names(resolved.Agents); !reflect.DeepEqual(got, []string{"Test"}) {
-		t.Fatalf("agent names = %v", got)
-	}
-	if got := names(resolved.CursorRulesTargets); !reflect.DeepEqual(got, []string{"Project Cursor"}) {
-		t.Fatalf("Cursor rule target names = %v", got)
-	}
-	wantCursorPath := filepath.Join(root, "project", ".cursor", "rules")
-	if resolved.CursorRulesTargets[0].Path != wantCursorPath {
-		t.Fatalf("Cursor rule target path = %q, want %q", resolved.CursorRulesTargets[0].Path, wantCursorPath)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := writeConfig(t, t.TempDir(), test.content)
+			_, err := config.Load(path)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Load() error = %v, want containing %q", err, test.want)
+			}
+		})
 	}
 }
 
-func TestResolveExpandsTildeFromUserHome(t *testing.T) {
-	userHome := t.TempDir()
-	t.Setenv("HOME", userHome)
-
-	resolved, err := config.Resolve(config.Options{
-		Home:       "~/agency",
-		NoUpstream: true,
-	})
-	if err != nil {
-		t.Fatalf("Resolve() error = %v", err)
-	}
-
-	want := filepath.Join(userHome, "agency", "Skills")
-	if resolved.SkillSource != want {
-		t.Fatalf("SkillSource = %q, want %q", resolved.SkillSource, want)
+func TestLoadRequiresConfigurationFile(t *testing.T) {
+	_, err := config.Load(filepath.Join(t.TempDir(), "missing.yaml"))
+	if err == nil || !strings.Contains(err.Error(), "load configuration") {
+		t.Fatalf("Load() error = %v", err)
 	}
 }
 
-func TestResolveIncludesCodexSystemAfterConfiguredTargets(t *testing.T) {
-	userHome := t.TempDir()
-	t.Setenv("HOME", userHome)
-	resolved, err := config.Resolve(config.Options{
-		Home:               t.TempDir(),
-		NoUpstream:         true,
-		IncludeCodexSystem: true,
-	})
+func TestDefaultPathUsesUserHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path, err := config.DefaultPath()
 	if err != nil {
-		t.Fatalf("Resolve() error = %v", err)
+		t.Fatalf("DefaultPath() error = %v", err)
 	}
-
-	if got := names(resolved.SkillTargets); !reflect.DeepEqual(got, []string{"Claude", "Codex", "Gemini", "Agent", "Codex System"}) {
-		t.Fatalf("skill target names = %v", got)
-	}
-	want := filepath.Join(userHome, ".codex", "skills", ".system")
-	if resolved.SkillTargets[4].Path != want {
-		t.Fatalf("Codex System path = %q, want %q", resolved.SkillTargets[4].Path, want)
+	if path != filepath.Join(home, ".agency.yaml") {
+		t.Fatalf("DefaultPath() = %q", path)
 	}
 }
 
-func names(paths []config.NamedPath) []string {
-	values := make([]string, len(paths))
-	for index, path := range paths {
-		values[index] = path.Name
+func writeConfig(t *testing.T, root, content string) string {
+	t.Helper()
+	path := filepath.Join(root, ".agency.yaml")
+	if err := os.WriteFile(path, []byte(strings.TrimSpace(content)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	return values
+	return path
+}
+
+func mustMkdir(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
 }

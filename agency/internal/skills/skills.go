@@ -13,17 +13,22 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
+	"go.yaml.in/yaml/v3"
 )
 
 const skillFilename = "SKILL.md"
-const upstreamLocalFolder = "matt-pocock"
+
+type Skill struct {
+	Name            string
+	Folder          string
+	Path            string
+	ValidationError string
+}
 
 type SkillSet struct {
-	Root       string
-	Skills     map[string]string
-	Duplicates map[string][]string
-	Exists     bool
+	Root   string
+	Skills []Skill
+	Exists bool
 }
 
 type NamedSkillSet struct {
@@ -32,12 +37,14 @@ type NamedSkillSet struct {
 }
 
 type TableRow struct {
-	Skill       string
-	Folder      string
-	SourcePath  string
-	TargetPaths map[string]string
-	Cells       []string
-	Origin      string
+	Skill           string
+	DisplayName     string
+	SourceName      string
+	SourcePath      string
+	TargetPaths     map[string]string
+	Cells           []string
+	Origin          string
+	ValidationError string
 }
 
 type snapshotFile struct {
@@ -45,94 +52,102 @@ type snapshotFile struct {
 	Hash [sha256.Size]byte
 }
 
-func Collect(root string, useFrontmatterName bool) (SkillSet, error) {
-	expandedRoot, err := config.ExpandPath(root)
-	if err != nil {
-		return SkillSet{}, err
-	}
-	_, err = os.Stat(expandedRoot)
+func Collect(root string) (SkillSet, error) {
+	metadata, err := os.Stat(root)
 	if errors.Is(err, fs.ErrNotExist) {
-		return SkillSet{
-			Root:       expandedRoot,
-			Skills:     map[string]string{},
-			Duplicates: map[string][]string{},
-		}, nil
+		return SkillSet{Root: root}, nil
 	}
 	if err != nil {
 		return SkillSet{}, err
+	}
+	if !metadata.IsDir() {
+		return SkillSet{}, fmt.Errorf("skill root is not a directory: %s", root)
 	}
 
-	collected := SkillSet{
-		Root:       expandedRoot,
-		Skills:     map[string]string{},
-		Duplicates: map[string][]string{},
-		Exists:     true,
-	}
-	err = filepath.WalkDir(expandedRoot, func(path string, entry fs.DirEntry, walkErr error) error {
+	collected := SkillSet{Root: root, Exists: true}
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if path != expandedRoot && entry.IsDir() && strings.HasPrefix(entry.Name(), ".") {
+		if path != root && entry.IsDir() && strings.HasPrefix(entry.Name(), ".") {
 			return filepath.SkipDir
 		}
 		if entry.IsDir() || entry.Name() != skillFilename {
 			return nil
 		}
-
 		parent := filepath.Dir(path)
-		name := filepath.Base(parent)
-		if useFrontmatterName {
-			frontmatterName, found, err := readFrontmatterName(path)
-			if err != nil {
-				return err
-			}
-			if found {
-				name = frontmatterName
-			}
-		}
-		relative, err := filepath.Rel(expandedRoot, parent)
+		folder, err := filepath.Rel(root, parent)
 		if err != nil {
 			return err
 		}
-		if existing, found := collected.Skills[name]; found {
-			if _, recorded := collected.Duplicates[name]; !recorded {
-				collected.Duplicates[name] = []string{filepath.ToSlash(existing)}
-			}
-			collected.Duplicates[name] = append(collected.Duplicates[name], filepath.ToSlash(relative))
-			return nil
+		name := filepath.Base(parent)
+		declaredName, validationError := readSkillName(path)
+		if validationError == "" && declaredName != name {
+			validationError = fmt.Sprintf("frontmatter name %q must match directory %q", declaredName, name)
 		}
-		collected.Skills[name] = relative
+		collected.Skills = append(collected.Skills, Skill{
+			Name:            name,
+			Folder:          folder,
+			Path:            parent,
+			ValidationError: validationError,
+		})
 		return nil
 	})
 	if err != nil {
 		return SkillSet{}, err
 	}
+
+	sort.Slice(collected.Skills, func(left, right int) bool {
+		if collected.Skills[left].Name == collected.Skills[right].Name {
+			return collected.Skills[left].Folder < collected.Skills[right].Folder
+		}
+		return collected.Skills[left].Name < collected.Skills[right].Name
+	})
+	counts := make(map[string]int, len(collected.Skills))
+	for _, skill := range collected.Skills {
+		counts[skill.Name]++
+	}
+	for index := range collected.Skills {
+		if counts[collected.Skills[index].Name] > 1 {
+			collected.Skills[index].ValidationError = "duplicate skill name in source: " + collected.Skills[index].Name
+		}
+	}
 	return collected, nil
 }
 
-func readFrontmatterName(path string) (string, bool, error) {
+func readSkillName(path string) (string, string) {
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return "", false, fmt.Errorf("read skill frontmatter %s: %w", path, err)
+		return "", err.Error()
 	}
 	if !utf8.Valid(content) {
-		return "", false, fmt.Errorf("read skill frontmatter %s: invalid UTF-8", path)
+		return "", "SKILL.md must be valid UTF-8"
 	}
-
-	lines := strings.Split(string(content), "\n")
-	if len(lines) == 0 || strings.TrimSpace(strings.TrimSuffix(lines[0], "\r")) != "---" {
-		return "", false, nil
+	text := string(content)
+	if !strings.HasPrefix(text, "---\n") && !strings.HasPrefix(text, "---\r\n") {
+		return "", "SKILL.md frontmatter is required"
 	}
-	for _, rawLine := range lines[1:] {
-		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
-		if line == "---" {
-			return "", false, nil
-		}
-		if name, found := strings.CutPrefix(line, "name:"); found {
-			return strings.Trim(strings.TrimSpace(name), "\"'"), true, nil
+	lines := strings.Split(text, "\n")
+	closing := -1
+	for index := 1; index < len(lines); index++ {
+		if strings.TrimSpace(strings.TrimSuffix(lines[index], "\r")) == "---" {
+			closing = index
+			break
 		}
 	}
-	return "", false, nil
+	if closing < 0 {
+		return "", "SKILL.md frontmatter closing delimiter is missing"
+	}
+	var metadata struct {
+		Name string `yaml:"name"`
+	}
+	if err := yaml.Unmarshal([]byte(strings.Join(lines[1:closing], "\n")), &metadata); err != nil {
+		return "", "invalid SKILL.md frontmatter: " + err.Error()
+	}
+	if metadata.Name == "" {
+		return "", "SKILL.md frontmatter name is required"
+	}
+	return metadata.Name, ""
 }
 
 func DirectoriesEqual(left, right string) (bool, error) {
@@ -148,14 +163,14 @@ func DirectoriesEqual(left, right string) (bool, error) {
 }
 
 func snapshot(root string) ([]snapshotFile, error) {
-	info, err := os.Stat(root)
+	metadata, err := os.Stat(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
 		return nil, err
 	}
-	if !info.IsDir() {
+	if !metadata.IsDir() {
 		return nil, nil
 	}
 
@@ -178,158 +193,11 @@ func snapshot(root string) ([]snapshotFile, error) {
 		if err != nil {
 			return err
 		}
-		files = append(files, snapshotFile{
-			Path: filepath.ToSlash(relative),
-			Hash: sha256.Sum256(content),
-		})
+		files = append(files, snapshotFile{Path: filepath.ToSlash(relative), Hash: sha256.Sum256(content)})
 		return nil
 	})
+	sort.Slice(files, func(left, right int) bool { return files[left].Path < files[right].Path })
 	return files, err
-}
-
-func LocalRows(source SkillSet, targets []NamedSkillSet) ([]string, []TableRow, error) {
-	headers := []string{"Skill", "Folder"}
-	for _, target := range targets {
-		headers = append(headers, target.Name)
-	}
-
-	var rows []TableRow
-	for _, skill := range sortedSkillNames(source.Skills) {
-		folder := source.Skills[skill]
-		sourcePath := filepath.Join(source.Root, folder)
-		targetPaths := make(map[string]string, len(targets))
-		cells := []string{skill, filepath.ToSlash(folder)}
-		for _, target := range targets {
-			path := TargetPath(target.Skills, skill)
-			targetPaths[target.Name] = path
-			status := "missing"
-			if _, found := target.Skills.Skills[skill]; found {
-				equal, err := DirectoriesEqual(sourcePath, path)
-				if err != nil {
-					return nil, nil, err
-				}
-				if equal {
-					status = "ok"
-				} else {
-					status = "stale"
-				}
-			}
-			cells = append(cells, status)
-		}
-		rows = append(rows, TableRow{
-			Skill:       skill,
-			Folder:      filepath.ToSlash(folder),
-			SourcePath:  sourcePath,
-			TargetPaths: targetPaths,
-			Cells:       cells,
-			Origin:      "local",
-		})
-	}
-
-	sourceNames := make(map[string]struct{}, len(source.Skills))
-	for skill := range source.Skills {
-		sourceNames[skill] = struct{}{}
-	}
-	targetNames := make(map[string]struct{})
-	for _, target := range targets {
-		for skill := range target.Skills.Skills {
-			targetNames[skill] = struct{}{}
-		}
-	}
-	var extraNames []string
-	for skill := range targetNames {
-		if _, found := sourceNames[skill]; !found {
-			extraNames = append(extraNames, skill)
-		}
-	}
-	sort.Strings(extraNames)
-	for _, skill := range extraNames {
-		var folders []string
-		targetPaths := make(map[string]string, len(targets))
-		for _, target := range targets {
-			if folder, found := target.Skills.Skills[skill]; found {
-				folders = append(folders, target.Name+":"+filepath.ToSlash(folder))
-			}
-		}
-		folder := strings.Join(folders, ", ")
-		cells := []string{skill, folder}
-		for _, target := range targets {
-			if _, found := target.Skills.Skills[skill]; found {
-				targetPaths[target.Name] = TargetPath(target.Skills, skill)
-				cells = append(cells, "extra")
-			} else {
-				cells = append(cells, "-")
-			}
-		}
-		rows = append(rows, TableRow{
-			Skill:       skill,
-			Folder:      folder,
-			TargetPaths: targetPaths,
-			Cells:       cells,
-			Origin:      "runtime",
-		})
-	}
-	return headers, rows, nil
-}
-
-func UpstreamRows(source SkillSet, upstreamSources []NamedSkillSet) ([]string, []TableRow, error) {
-	headers := []string{"Skill", "Folder", "Local"}
-	var rows []TableRow
-	for _, upstream := range upstreamSources {
-		for _, skill := range sortedSkillNames(upstream.Skills.Skills) {
-			folder := upstream.Skills.Skills[skill]
-			sourcePath := filepath.Join(upstream.Skills.Root, folder)
-			localPath := filepath.Join(source.Root, upstreamLocalFolder, skill)
-			status := "missing"
-			if _, err := os.Lstat(localPath); err == nil {
-				equal, err := DirectoriesEqual(sourcePath, localPath)
-				if err != nil {
-					return nil, nil, err
-				}
-				if equal {
-					status = "ok"
-				} else {
-					status = "stale"
-				}
-			} else if !errors.Is(err, fs.ErrNotExist) {
-				return nil, nil, err
-			}
-			displayFolder := "upstream/" + upstream.Name + "/" + filepath.ToSlash(folder)
-			rows = append(rows, TableRow{
-				Skill:       skill,
-				Folder:      displayFolder,
-				SourcePath:  sourcePath,
-				TargetPaths: map[string]string{"Local": localPath},
-				Cells:       []string{skill, displayFolder, status},
-				Origin:      "upstream",
-			})
-		}
-	}
-	return headers, rows, nil
-}
-
-func SourcePath(source SkillSet, skill string) (string, bool) {
-	relative, found := source.Skills[skill]
-	if !found {
-		return "", false
-	}
-	return filepath.Join(source.Root, relative), true
-}
-
-func TargetPath(target SkillSet, skill string) string {
-	if relative, found := target.Skills[skill]; found {
-		return filepath.Join(target.Root, relative)
-	}
-	return filepath.Join(target.Root, skill)
-}
-
-func sortedSkillNames(values map[string]string) []string {
-	names := make([]string, 0, len(values))
-	for name := range values {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
 }
 
 func CopyDirectory(source, destination string) error {
