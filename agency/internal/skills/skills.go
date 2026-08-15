@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -17,6 +18,8 @@ import (
 )
 
 const skillFilename = "SKILL.md"
+
+var skillNamePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 type Skill struct {
 	Name            string
@@ -139,7 +142,8 @@ func readSkillName(path string) (string, string) {
 		return "", "SKILL.md frontmatter closing delimiter is missing"
 	}
 	var metadata struct {
-		Name string `yaml:"name"`
+		Name        string `yaml:"name"`
+		Description string `yaml:"description"`
 	}
 	if err := yaml.Unmarshal([]byte(strings.Join(lines[1:closing], "\n")), &metadata); err != nil {
 		return "", "invalid SKILL.md frontmatter: " + err.Error()
@@ -147,7 +151,36 @@ func readSkillName(path string) (string, string) {
 	if metadata.Name == "" {
 		return "", "SKILL.md frontmatter name is required"
 	}
+	if strings.TrimSpace(metadata.Description) == "" {
+		return metadata.Name, "SKILL.md frontmatter description is required"
+	}
 	return metadata.Name, ""
+}
+
+func replaceSkillName(content []byte, name string) ([]byte, error) {
+	if !utf8.Valid(content) {
+		return nil, errors.New("SKILL.md must be valid UTF-8")
+	}
+	lines := strings.Split(string(content), "\n")
+	if len(lines) < 3 || strings.TrimSuffix(lines[0], "\r") != "---" {
+		return nil, errors.New("SKILL.md frontmatter is required")
+	}
+	for index := 1; index < len(lines); index++ {
+		line := strings.TrimSuffix(lines[index], "\r")
+		if line == "---" {
+			break
+		}
+		if !strings.HasPrefix(line, "name:") {
+			continue
+		}
+		ending := ""
+		if strings.HasSuffix(lines[index], "\r") {
+			ending = "\r"
+		}
+		lines[index] = "name: " + name + ending
+		return []byte(strings.Join(lines, "\n")), nil
+	}
+	return nil, errors.New("SKILL.md frontmatter name is required")
 }
 
 func DirectoriesEqual(left, right string) (bool, error) {

@@ -18,42 +18,43 @@ import (
 )
 
 const (
-	managedBlockStart = "<!-- agency:instructions:start -->"
-	managedBlockEnd   = "<!-- agency:instructions:end -->"
+	managedBlockStart = "<!-- agency:rules:start -->"
+	managedBlockEnd   = "<!-- agency:rules:end -->"
 	legacyMetadata    = "Metadata: Copied from NightWatch/Settings/AI/AGENTS.md"
+	ruleTemplate      = "---\ntitle: \ndescription: \n---\n"
 )
 
-var instructionFilenamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.md$`)
+var ruleFilenamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.md$`)
 
-type InstructionStatus string
+type RuleStatus string
 
 const (
-	Synced   InstructionStatus = "Synced"
-	Stale    InstructionStatus = "Stale"
-	Invalid  InstructionStatus = "Invalid"
-	NoStatus InstructionStatus = "-"
+	Synced   RuleStatus = "Synced"
+	Stale    RuleStatus = "Stale"
+	Invalid  RuleStatus = "Invalid"
+	NoStatus RuleStatus = "-"
 )
 
-type InstructionRegistration string
+type RuleRegistration string
 
 const (
-	Registered InstructionRegistration = "Registered"
-	Available  InstructionRegistration = "Available"
-	Custom     InstructionRegistration = "Custom"
+	Registered RuleRegistration = "Registered"
+	Available  RuleRegistration = "Available"
+	Custom     RuleRegistration = "Custom"
 )
 
-type InstructionSection struct {
+type RuleSection struct {
 	Heading string
 	Content string
 }
 
-type InstructionSummary struct {
+type RuleSummary struct {
 	SourceName       string
 	Filename         string
 	Heading          string
 	Description      string
-	Registration     InstructionRegistration
-	Status           InstructionStatus
+	Registration     RuleRegistration
+	Status           RuleStatus
 	SourcePath       string
 	SourceContent    string
 	ExpectedContent  string
@@ -62,16 +63,16 @@ type InstructionSummary struct {
 	ValidationErrors []string
 }
 
-type Instruction struct {
+type Rule struct {
 	Path     string
 	Exists   bool
-	Sections []InstructionSection
+	Sections []RuleSection
 }
 
 type Agent struct {
 	Name              string
-	Instruction       Instruction
-	Summaries         []InstructionSummary
+	Rule              Rule
+	Summaries         []RuleSummary
 	SectionCount      int
 	StaleSectionCount int
 }
@@ -80,7 +81,77 @@ type Collection struct {
 	Items []Agent
 }
 
-type sourceInstruction struct {
+func LoadRuleSources(sourceConfigs []config.NamedPath) ([]RuleSummary, error) {
+	sources, err := loadSources(sourceConfigs)
+	if err != nil {
+		return nil, err
+	}
+	summaries := make([]RuleSummary, 0, len(sources))
+	for _, source := range sources {
+		summary := sourceSummary(source)
+		if len(summary.ValidationErrors) > 0 {
+			summary.Status = Invalid
+		}
+		summaries = append(summaries, summary)
+	}
+	return summaries, nil
+}
+
+func CreateSourceRule(source config.NamedPath, filename string) (string, error) {
+	if !ruleFilenamePattern.MatchString(filename) || filepath.Base(filename) != filename {
+		return "", fmt.Errorf("invalid Rule filename %q", filename)
+	}
+	path := filepath.Join(source.Path, filename)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return "", fmt.Errorf("create Rule source %s: %w", path, err)
+	}
+	_, writeErr := file.WriteString(ruleTemplate)
+	closeErr := file.Close()
+	if writeErr != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("write Rule source %s: %w", path, writeErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("close Rule source %s: %w", path, closeErr)
+	}
+	return path, nil
+}
+
+func RenameSourceRule(rule RuleSummary, filename string) (string, error) {
+	if rule.SourcePath == "" {
+		return "", errors.New("Rule source path is required")
+	}
+	if !ruleFilenamePattern.MatchString(filename) || filepath.Base(filename) != filename {
+		return "", fmt.Errorf("invalid Rule filename %q", filename)
+	}
+	destination := filepath.Join(filepath.Dir(rule.SourcePath), filename)
+	if destination == rule.SourcePath {
+		return destination, nil
+	}
+	if _, err := os.Lstat(destination); err == nil {
+		return "", fmt.Errorf("Rule source already exists: %s", destination)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	if err := os.Rename(rule.SourcePath, destination); err != nil {
+		return "", fmt.Errorf("rename Rule source %s to %s: %w", rule.SourcePath, destination, err)
+	}
+	return destination, nil
+}
+
+func DeleteSourceRule(rule RuleSummary) error {
+	if rule.SourcePath == "" {
+		return errors.New("Rule source path is required")
+	}
+	if err := os.Remove(rule.SourcePath); err != nil {
+		return fmt.Errorf("delete Rule source %s: %w", rule.SourcePath, err)
+	}
+	return nil
+}
+
+type sourceRule struct {
 	sourceName       string
 	filename         string
 	title            string
@@ -96,7 +167,7 @@ type frontmatter struct {
 }
 
 type managedEntry struct {
-	section    InstructionSection
+	section    RuleSection
 	sourcePath string
 }
 
@@ -124,74 +195,74 @@ func Load(sourceConfigs, targets []config.NamedPath) (Collection, error) {
 	return Collection{Items: items}, nil
 }
 
-func loadSources(configs []config.NamedPath) ([]sourceInstruction, error) {
-	var instructions []sourceInstruction
+func loadSources(configs []config.NamedPath) ([]sourceRule, error) {
+	var rules []sourceRule
 	for _, source := range configs {
 		info, err := os.Stat(source.Path)
 		if err != nil {
 			return nil, err
 		}
 		if !info.IsDir() {
-			return nil, fmt.Errorf("Instruction source must be a directory: %s", source.Path)
+			return nil, fmt.Errorf("Rule source must be a directory: %s", source.Path)
 		}
 		entries, err := os.ReadDir(source.Path)
 		if err != nil {
-			return nil, fmt.Errorf("read Instruction source directory %s: %w", source.Path, err)
+			return nil, fmt.Errorf("read Rule source directory %s: %w", source.Path, err)
 		}
 		for _, entry := range entries {
 			if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
 				continue
 			}
-			instructions = append(instructions, loadSource(
+			rules = append(rules, loadSource(
 				filepath.Join(source.Path, entry.Name()),
 				source.Name,
 				entry.Name(),
 			))
 		}
 	}
-	markDuplicateTitles(instructions)
-	sort.Slice(instructions, func(left, right int) bool {
-		if instructions[left].sourceName == instructions[right].sourceName {
-			return instructions[left].filename < instructions[right].filename
+	markDuplicateTitles(rules)
+	sort.Slice(rules, func(left, right int) bool {
+		if rules[left].sourceName == rules[right].sourceName {
+			return rules[left].filename < rules[right].filename
 		}
-		return instructions[left].sourceName < instructions[right].sourceName
+		return rules[left].sourceName < rules[right].sourceName
 	})
-	return instructions, nil
+	return rules, nil
 }
 
-func loadSource(path, sourceName, filename string) sourceInstruction {
-	instruction := sourceInstruction{
+func loadSource(path, sourceName, filename string) sourceRule {
+	rule := sourceRule{
 		sourceName: sourceName,
 		filename:   filename,
 		path:       path,
 		title:      strings.TrimSuffix(filename, filepath.Ext(filename)),
 	}
-	if !instructionFilenamePattern.MatchString(filename) {
-		instruction.validationErrors = append(instruction.validationErrors,
+	if !ruleFilenamePattern.MatchString(filename) {
+		rule.validationErrors = append(rule.validationErrors,
 			"filename must match ^[A-Za-z0-9][A-Za-z0-9._-]*\\.md$")
 	}
 	content, err := readText(path)
 	if err != nil {
-		instruction.validationErrors = append(instruction.validationErrors, err.Error())
-		return instruction
+		rule.validationErrors = append(rule.validationErrors, err.Error())
+		return rule
 	}
-	instruction.content = content
+	rule.content = content
 	header, _, err := splitFrontmatter(normalize(content))
 	if err != nil {
-		instruction.validationErrors = append(instruction.validationErrors, err.Error())
-		return instruction
+		rule.validationErrors = append(rule.validationErrors, err.Error())
+		return rule
 	}
 	var metadata frontmatter
 	decoder := yaml.NewDecoder(strings.NewReader(header))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&metadata); err != nil {
-		instruction.validationErrors = append(instruction.validationErrors, "invalid frontmatter: "+err.Error())
-		return instruction
+		rule.validationErrors = append(rule.validationErrors, "invalid frontmatter: "+err.Error())
+		return rule
 	}
-	instruction.title = metadata.Title
-	instruction.description = metadata.Description
-	instruction.validationErrors = append(instruction.validationErrors, validateMetadata(header, metadata)...)
-	return instruction
+	rule.title = metadata.Title
+	rule.description = metadata.Description
+	rule.validationErrors = append(rule.validationErrors, validateMetadata(header, metadata)...)
+	return rule
 }
 
 func splitFrontmatter(content string) (string, string, error) {
@@ -260,11 +331,11 @@ func frontmatterFieldContainsHash(raw, field string) bool {
 	return false
 }
 
-func markDuplicateTitles(instructions []sourceInstruction) {
+func markDuplicateTitles(rules []sourceRule) {
 	byTitle := make(map[string][]int)
-	for index, instruction := range instructions {
-		if instruction.title != "" {
-			byTitle[instruction.title] = append(byTitle[instruction.title], index)
+	for index, rule := range rules {
+		if rule.title != "" {
+			byTitle[rule.title] = append(byTitle[rule.title], index)
 		}
 	}
 	for title, indexes := range byTitle {
@@ -272,15 +343,15 @@ func markDuplicateTitles(instructions []sourceInstruction) {
 			continue
 		}
 		for _, index := range indexes {
-			instructions[index].validationErrors = append(
-				instructions[index].validationErrors,
+			rules[index].validationErrors = append(
+				rules[index].validationErrors,
 				fmt.Sprintf("title %q is duplicated", title),
 			)
 		}
 	}
 }
 
-func loadIndexTarget(sources []sourceInstruction, target config.NamedPath) (Agent, error) {
+func loadIndexTarget(sources []sourceRule, target config.NamedPath) (Agent, error) {
 	path := target.Path
 	content, exists, err := readOptionalText(path)
 	if err != nil {
@@ -288,18 +359,18 @@ func loadIndexTarget(sources []sourceInstruction, target config.NamedPath) (Agen
 	}
 	block, err := parseManagedBlock(content)
 	if err != nil {
-		return Agent{}, fmt.Errorf("load %s Instructions: %w", target.Name, err)
+		return Agent{}, fmt.Errorf("load %s Rules: %w", target.Name, err)
 	}
 	entries, err := parseManagedEntries(block.content)
 	if err != nil {
-		return Agent{}, fmt.Errorf("load %s managed Instructions: %w", target.Name, err)
+		return Agent{}, fmt.Errorf("load %s managed Rules: %w", target.Name, err)
 	}
 	entryByPath := make(map[string]managedEntry, len(entries))
 	for _, entry := range entries {
 		entryByPath[filepath.Clean(entry.sourcePath)] = entry
 	}
 
-	summaries := make([]InstructionSummary, 0, len(sources)+len(entries))
+	summaries := make([]RuleSummary, 0, len(sources)+len(entries))
 	knownPaths := make(map[string]bool, len(sources))
 	for _, source := range sources {
 		knownPaths[filepath.Clean(source.path)] = true
@@ -333,7 +404,7 @@ func loadIndexTarget(sources []sourceInstruction, target config.NamedPath) (Agen
 		if knownPaths[filepath.Clean(entry.sourcePath)] {
 			continue
 		}
-		summaries = append(summaries, InstructionSummary{
+		summaries = append(summaries, RuleSummary{
 			Heading:        entry.section.Heading,
 			Registration:   Custom,
 			Status:         NoStatus,
@@ -348,7 +419,7 @@ func loadIndexTarget(sources []sourceInstruction, target config.NamedPath) (Agen
 		return Agent{}, err
 	}
 	for _, section := range outsideSections {
-		summaries = append(summaries, InstructionSummary{
+		summaries = append(summaries, RuleSummary{
 			Heading:        section.Heading,
 			Registration:   Custom,
 			Status:         NoStatus,
@@ -357,7 +428,7 @@ func loadIndexTarget(sources []sourceInstruction, target config.NamedPath) (Agen
 	}
 	return Agent{
 		Name: target.Name,
-		Instruction: Instruction{
+		Rule: Rule{
 			Path:     path,
 			Exists:   exists,
 			Sections: outsideSections,
@@ -368,8 +439,8 @@ func loadIndexTarget(sources []sourceInstruction, target config.NamedPath) (Agen
 	}, nil
 }
 
-func sourceSummary(source sourceInstruction) InstructionSummary {
-	return InstructionSummary{
+func sourceSummary(source sourceRule) RuleSummary {
+	return RuleSummary{
 		SourceName:       source.sourceName,
 		Filename:         source.filename,
 		Heading:          source.title,
@@ -382,7 +453,7 @@ func sourceSummary(source sourceInstruction) InstructionSummary {
 	}
 }
 
-func countStale(summaries []InstructionSummary) int {
+func countStale(summaries []RuleSummary) int {
 	count := 0
 	for _, summary := range summaries {
 		if summary.Status == Stale {
@@ -399,12 +470,12 @@ func parseManagedBlock(content string) (managedBlock, error) {
 		return managedBlock{prefix: content}, nil
 	}
 	if startCount != 1 || endCount != 1 {
-		return managedBlock{}, errors.New("managed Instruction markers must appear exactly once")
+		return managedBlock{}, errors.New("managed Rule markers must appear exactly once")
 	}
 	start := strings.Index(content, managedBlockStart)
 	end := strings.Index(content, managedBlockEnd)
 	if end < start {
-		return managedBlock{}, errors.New("managed Instruction markers are out of order")
+		return managedBlock{}, errors.New("managed Rule markers are out of order")
 	}
 	managedStart := start + len(managedBlockStart)
 	return managedBlock{
@@ -431,27 +502,27 @@ func parseManagedEntries(content string) ([]managedEntry, error) {
 	return entries, nil
 }
 
-func readLinkPath(section InstructionSection) (string, error) {
+func readLinkPath(section RuleSection) (string, error) {
 	lines := strings.Split(section.Content, "\n")
 	if len(lines) == 0 {
-		return "", fmt.Errorf("Instruction %q is missing Read link", section.Heading)
+		return "", fmt.Errorf("Rule %q is missing Read link", section.Heading)
 	}
 	line := lines[len(lines)-1]
 	const prefix = "Read ["
 	const suffix = ")."
 	open := strings.LastIndex(line, "](")
 	if !strings.HasPrefix(line, prefix) || open < len(prefix) || !strings.HasSuffix(line, suffix) {
-		return "", fmt.Errorf("Instruction %q has invalid Read link", section.Heading)
+		return "", fmt.Errorf("Rule %q has invalid Read link", section.Heading)
 	}
 	escapedPath := line[open+2 : len(line)-len(suffix)]
 	path, err := url.PathUnescape(escapedPath)
 	if err != nil {
-		return "", fmt.Errorf("Instruction %q Read link: %w", section.Heading, err)
+		return "", fmt.Errorf("Rule %q Read link: %w", section.Heading, err)
 	}
 	return filepath.FromSlash(path), nil
 }
 
-func renderIndexEntry(source sourceInstruction) string {
+func renderIndexEntry(source sourceRule) string {
 	title := escapeLinkLabel(source.title)
 	path := (&url.URL{Path: filepath.ToSlash(source.path)}).EscapedPath()
 	return "# " + source.title + "\n\n" + source.description + "\nRead [" + title + "](" + path + ")."
@@ -462,7 +533,7 @@ func escapeLinkLabel(value string) string {
 	return replacer.Replace(value)
 }
 
-func renderSection(section InstructionSection) string {
+func renderSection(section RuleSection) string {
 	content := "# " + section.Heading
 	if section.Content != "" {
 		content += "\n\n" + section.Content
@@ -470,21 +541,21 @@ func renderSection(section InstructionSection) string {
 	return content
 }
 
-func SyncInstruction(target Agent, instruction InstructionSummary, overwrite bool) error {
-	if len(instruction.ValidationErrors) > 0 || instruction.Status == Invalid {
-		return fmt.Errorf("invalid instruction %s: %s", instruction.Filename, strings.Join(instruction.ValidationErrors, "; "))
+func SyncRule(target Agent, rule RuleSummary, overwrite bool) error {
+	if len(rule.ValidationErrors) > 0 || rule.Status == Invalid {
+		return fmt.Errorf("invalid rule %s: %s", rule.Filename, strings.Join(rule.ValidationErrors, "; "))
 	}
-	if instruction.SourcePath == "" {
-		return errors.New("Instruction source path is required")
+	if rule.SourcePath == "" {
+		return errors.New("Rule source path is required")
 	}
-	if instruction.Registration == Registered && !overwrite {
-		return fmt.Errorf("Instruction is already registered: %s", instruction.Heading)
+	if rule.Registration == Registered && !overwrite {
+		return fmt.Errorf("Rule is already registered: %s", rule.Heading)
 	}
-	return syncIndexInstruction(target, instruction)
+	return syncIndexRule(target, rule)
 }
 
-func syncIndexInstruction(target Agent, instruction InstructionSummary) error {
-	content, _, err := readOptionalText(target.Instruction.Path)
+func syncIndexRule(target Agent, rule RuleSummary) error {
+	content, _, err := readOptionalText(target.Rule.Path)
 	if err != nil {
 		return err
 	}
@@ -500,21 +571,21 @@ func syncIndexInstruction(target Agent, instruction InstructionSummary) error {
 	for _, entry := range entries {
 		selected[filepath.Clean(entry.sourcePath)] = true
 	}
-	selected[filepath.Clean(instruction.SourcePath)] = true
+	selected[filepath.Clean(rule.SourcePath)] = true
 	return writeManagedIndex(target, block, selected)
 }
 
-func DeleteInstruction(target Agent, instruction InstructionSummary) error {
-	if instruction.Registration != Registered && instruction.Registration != Custom {
-		return fmt.Errorf("Instruction is not registered: %s", instruction.Heading)
+func DeleteRule(target Agent, rule RuleSummary) error {
+	if rule.Registration != Registered && rule.Registration != Custom {
+		return fmt.Errorf("Rule is not registered: %s", rule.Heading)
 	}
-	if instruction.Registration == Custom {
-		if instruction.Managed {
-			return deleteManagedIndexInstruction(target, instruction)
+	if rule.Registration == Custom {
+		if rule.Managed {
+			return deleteManagedIndexRule(target, rule)
 		}
-		return deleteCustomIndexSection(target.Instruction.Path, instruction.Heading)
+		return deleteCustomIndexSection(target.Rule.Path, rule.Heading)
 	}
-	return deleteManagedIndexInstruction(target, instruction)
+	return deleteManagedIndexRule(target, rule)
 }
 
 func writeManagedIndex(target Agent, block managedBlock, selected map[string]bool) error {
@@ -547,17 +618,17 @@ func writeManagedIndex(target Agent, block managedBlock, selected map[string]boo
 		}
 		content += managed + "\n"
 	}
-	if err := os.MkdirAll(filepath.Dir(target.Instruction.Path), 0o755); err != nil {
-		return fmt.Errorf("create Instruction directory %s: %w", filepath.Dir(target.Instruction.Path), err)
+	if err := os.MkdirAll(filepath.Dir(target.Rule.Path), 0o755); err != nil {
+		return fmt.Errorf("create Rule directory %s: %w", filepath.Dir(target.Rule.Path), err)
 	}
-	if err := os.WriteFile(target.Instruction.Path, []byte(content), 0o644); err != nil {
-		return fmt.Errorf("write Instruction index %s: %w", target.Instruction.Path, err)
+	if err := os.WriteFile(target.Rule.Path, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("write Rule index %s: %w", target.Rule.Path, err)
 	}
 	return nil
 }
 
-func deleteManagedIndexInstruction(target Agent, instruction InstructionSummary) error {
-	content, _, err := readOptionalText(target.Instruction.Path)
+func deleteManagedIndexRule(target Agent, rule RuleSummary) error {
+	content, _, err := readOptionalText(target.Rule.Path)
 	if err != nil {
 		return err
 	}
@@ -573,7 +644,7 @@ func deleteManagedIndexInstruction(target Agent, instruction InstructionSummary)
 	for _, entry := range entries {
 		selected[filepath.Clean(entry.sourcePath)] = true
 	}
-	delete(selected, filepath.Clean(instruction.SourcePath))
+	delete(selected, filepath.Clean(rule.SourcePath))
 	return writeManagedIndex(target, block, selected)
 }
 
@@ -595,7 +666,7 @@ func deleteCustomIndexSection(path, heading string) error {
 		suffix, found = deleteSectionContent(block.suffix, heading)
 	}
 	if !found {
-		return fmt.Errorf("InstructionSection does not exist: %s", heading)
+		return fmt.Errorf("RuleSection does not exist: %s", heading)
 	}
 	managed := managedBlockStart + "\n"
 	if block.content != "" {
@@ -603,7 +674,7 @@ func deleteCustomIndexSection(path, heading string) error {
 	}
 	managed += managedBlockEnd
 	if err := os.WriteFile(path, []byte(prefix+managed+suffix), 0o644); err != nil {
-		return fmt.Errorf("delete InstructionSection %s from %s: %w", heading, path, err)
+		return fmt.Errorf("delete RuleSection %s from %s: %w", heading, path, err)
 	}
 	return nil
 }
@@ -672,18 +743,18 @@ func readOptionalText(path string) (string, bool, error) {
 	return content, true, nil
 }
 
-func parseSections(content string) ([]InstructionSection, error) {
-	var sections []InstructionSection
+func parseSections(content string) ([]RuleSection, error) {
+	var sections []RuleSection
 	heading := ""
 	var lines []string
 	for _, line := range strings.Split(content, "\n") {
 		if value, found := strings.CutPrefix(line, "# "); found {
 			value = strings.TrimSpace(value)
 			if value == "" {
-				return nil, errors.New("InstructionSection heading cannot be empty")
+				return nil, errors.New("RuleSection heading cannot be empty")
 			}
 			if heading != "" {
-				sections = append(sections, InstructionSection{
+				sections = append(sections, RuleSection{
 					Heading: heading,
 					Content: strings.TrimSpace(strings.Join(lines, "\n")),
 				})
@@ -697,7 +768,7 @@ func parseSections(content string) ([]InstructionSection, error) {
 		}
 	}
 	if heading != "" {
-		sections = append(sections, InstructionSection{
+		sections = append(sections, RuleSection{
 			Heading: heading,
 			Content: strings.TrimSpace(strings.Join(lines, "\n")),
 		})
@@ -707,7 +778,7 @@ func parseSections(content string) ([]InstructionSection, error) {
 
 func DeleteSection(path, heading string) error {
 	if strings.TrimSpace(heading) == "" {
-		return errors.New("InstructionSection heading cannot be empty")
+		return errors.New("RuleSection heading cannot be empty")
 	}
 	content, err := readText(path)
 	if err != nil {
@@ -715,10 +786,10 @@ func DeleteSection(path, heading string) error {
 	}
 	updated, found := deleteSectionContent(content, heading)
 	if !found {
-		return fmt.Errorf("InstructionSection does not exist: %s", heading)
+		return fmt.Errorf("RuleSection does not exist: %s", heading)
 	}
 	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
-		return fmt.Errorf("delete InstructionSection %s from %s: %w", heading, path, err)
+		return fmt.Errorf("delete RuleSection %s from %s: %w", heading, path, err)
 	}
 	return nil
 }

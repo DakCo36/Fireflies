@@ -9,12 +9,17 @@ import (
 type Agency struct {
 	Config config.Config
 	Agents agent.Collection
+	Rules  []agent.RuleSummary
 	Skills *skills.Manager
 }
 
 func Load(configuration config.Config) (*Agency, error) {
-	instructionTargets, skillTargets := targets(configuration.Agents)
-	agents, err := agent.Load(configuration.InstructionSources, instructionTargets)
+	rules, err := agent.LoadRuleSources(configuration.RuleSources)
+	if err != nil {
+		return nil, err
+	}
+	ruleTargets, skillTargets := targets(configuration.Agents)
+	agents, err := agent.Load(configuration.RuleSources, ruleTargets)
 	if err != nil {
 		return nil, err
 	}
@@ -22,25 +27,30 @@ func Load(configuration config.Config) (*Agency, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Agency{Config: configuration, Agents: agents, Skills: skillManager}, nil
+	return &Agency{Config: configuration, Agents: agents, Rules: rules, Skills: skillManager}, nil
 }
 
 func (agency *Agency) Reload() error {
-	instructionTargets, _ := targets(agency.Config.Agents)
-	agents, err := agent.Load(agency.Config.InstructionSources, instructionTargets)
+	rules, err := agent.LoadRuleSources(agency.Config.RuleSources)
 	if err != nil {
 		return err
 	}
+	ruleTargets, _ := targets(agency.Config.Agents)
+	agents, err := agent.Load(agency.Config.RuleSources, ruleTargets)
+	if err != nil {
+		return err
+	}
+	agency.Rules = rules
 	agency.Agents = agents
 	return agency.Skills.Reload()
 }
 
 func targets(agents []config.Agent) ([]config.NamedPath, []config.NamedPath) {
-	instructions := make([]config.NamedPath, 0, len(agents))
+	rules := make([]config.NamedPath, 0, len(agents))
 	skills := make([]config.NamedPath, 0, len(agents))
 	for _, configured := range agents {
-		instructions = append(instructions, config.NamedPath{Name: configured.Name, Path: configured.InstructionPath})
+		rules = append(rules, config.NamedPath{Name: configured.Name, Path: configured.RulePath})
 		skills = append(skills, config.NamedPath{Name: configured.Name, Path: configured.SkillPath})
 	}
-	return instructions, skills
+	return rules, skills
 }

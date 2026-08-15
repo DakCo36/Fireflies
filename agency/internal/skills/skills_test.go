@@ -31,6 +31,80 @@ func TestCollectUsesDirectoryNameAndValidatesFrontmatterName(t *testing.T) {
 	}
 }
 
+func TestManagerCreatesEditableSourceSkillTemplate(t *testing.T) {
+	root := t.TempDir()
+	manager, err := skills.LoadManager(
+		[]config.NamedPath{{Name: "personal", Path: root}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := manager.CreateSourceSkill("personal", "code-review")
+	if err != nil {
+		t.Fatalf("CreateSourceSkill() error = %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(path, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "name: code-review") || !strings.Contains(string(content), "description:") {
+		t.Fatalf("template = %q", content)
+	}
+	if row := manager.SourceRows()[0]; !strings.Contains(row.ValidationError, "description is required") {
+		t.Fatalf("created template validation = %#v", row)
+	}
+}
+
+func TestManagerRenamesSourceSkillDirectoryAndFrontmatter(t *testing.T) {
+	root := t.TempDir()
+	writeSkill(t, root, "old-name", "old-name", "body")
+	manager, err := skills.LoadManager(
+		[]config.NamedPath{{Name: "personal", Path: root}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := manager.RenameSourceSkill(manager.SourceRows()[0], "new-name")
+	if err != nil {
+		t.Fatalf("RenameSourceSkill() error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "old-name")); !os.IsNotExist(err) {
+		t.Fatalf("old directory still exists: %v", err)
+	}
+	content, err := os.ReadFile(filepath.Join(path, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "name: new-name") {
+		t.Fatalf("frontmatter = %q", content)
+	}
+	body, err := os.ReadFile(filepath.Join(path, "body.txt"))
+	if err != nil || string(body) != "body" {
+		t.Fatalf("bundle body = %q, error = %v", body, err)
+	}
+}
+
+func TestManagerDeletesSourceSkillBundle(t *testing.T) {
+	root := t.TempDir()
+	writeSkill(t, root, "delete-me", "delete-me", "body")
+	manager, err := skills.LoadManager(
+		[]config.NamedPath{{Name: "personal", Path: root}},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := manager.SourceRows()[0]
+	if err := manager.DeleteSourceSkill(row); err != nil {
+		t.Fatalf("DeleteSourceSkill() error = %v", err)
+	}
+	if _, err := os.Stat(row.SourcePath); !os.IsNotExist(err) {
+		t.Fatalf("source bundle still exists: %v", err)
+	}
+}
+
 func TestCollectMarksDuplicateNamesWithinSourceInvalid(t *testing.T) {
 	root := t.TempDir()
 	writeSkill(t, root, "one/deploy", "deploy", "one")

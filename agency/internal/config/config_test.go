@@ -12,14 +12,14 @@ import (
 func TestLoadReadsStrictConfigurationAndResolvesRuntimePaths(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	instructions := filepath.Join(home, "Instructions")
+	rules := filepath.Join(home, "Rules")
 	skills := filepath.Join(home, "Skills")
-	mustMkdir(t, instructions)
+	mustMkdir(t, rules)
 	mustMkdir(t, skills)
 	path := writeConfig(t, home, `
-instructions:
+rules:
   - name: workspace
-    path: Instructions
+    path: Rules
 skills:
   - name: personal
     path: ~/Skills
@@ -35,14 +35,14 @@ agents:
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if got := loaded.InstructionSources[0].Path; got != instructions {
-		t.Fatalf("instruction path = %q, want %q", got, instructions)
+	if got := loaded.RuleSources[0].Path; got != rules {
+		t.Fatalf("rule path = %q, want %q", got, rules)
 	}
 	if got := loaded.SkillSources[0].Path; got != skills {
 		t.Fatalf("skill path = %q, want %q", got, skills)
 	}
 	want := []struct {
-		id, skillPath, instructionPath string
+		id, skillPath, rulePath string
 	}{
 		{"claude", ".claude/skills", ".claude/CLAUDE.md"},
 		{"codex", ".codex/skills", ".codex/AGENTS.md"},
@@ -57,8 +57,8 @@ agents:
 		if agent.SkillPath != filepath.Join(home, filepath.FromSlash(want[index].skillPath)) {
 			t.Fatalf("agent skill path = %q", agent.SkillPath)
 		}
-		if agent.InstructionPath != filepath.Join(home, filepath.FromSlash(want[index].instructionPath)) {
-			t.Fatalf("agent instruction path = %q", agent.InstructionPath)
+		if agent.RulePath != filepath.Join(home, filepath.FromSlash(want[index].rulePath)) {
+			t.Fatalf("agent rule path = %q", agent.RulePath)
 		}
 	}
 }
@@ -66,14 +66,14 @@ agents:
 func TestLoadAllowsEmptySourceLists(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	path := writeConfig(t, home, "instructions: []\nskills: []\nagents: [codex]\n")
+	path := writeConfig(t, home, "rules: []\nskills: []\nagents: [codex]\n")
 
 	loaded, err := config.Load(path)
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if len(loaded.InstructionSources) != 0 || len(loaded.SkillSources) != 0 {
-		t.Fatalf("sources = %#v, %#v", loaded.InstructionSources, loaded.SkillSources)
+	if len(loaded.RuleSources) != 0 || len(loaded.SkillSources) != 0 {
+		t.Fatalf("sources = %#v, %#v", loaded.RuleSources, loaded.SkillSources)
 	}
 }
 
@@ -89,6 +89,7 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		want    string
 	}{
 		{name: "unknown field", content: "skill: []\nagents: [codex]\n", want: "field skill not found"},
+		{name: "legacy instructions field", content: "instructions: []\nagents: [codex]\n", want: "field instructions not found"},
 		{name: "missing agents", content: "skills: []\n", want: "agents must contain"},
 		{name: "empty agents", content: "agents: []\n", want: "agents must contain"},
 		{name: "unknown agent", content: "agents: [cursor]\n", want: "unsupported agent"},
@@ -96,7 +97,7 @@ func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 		{name: "unsafe source name", content: "skills:\n  - name: 'bad:name'\n    path: source\nagents: [codex]\n", want: "invalid source name"},
 		{name: "duplicate source name", content: "skills:\n  - name: same\n    path: source\n  - name: same\n    path: source/nested\nagents: [codex]\n", want: "duplicate source name"},
 		{name: "overlapping source path", content: "skills:\n  - name: parent\n    path: source\n  - name: child\n    path: source/nested\nagents: [codex]\n", want: "overlapping source paths"},
-		{name: "missing source", content: "instructions:\n  - name: missing\n    path: absent\nagents: [codex]\n", want: "source directory"},
+		{name: "missing source", content: "rules:\n  - name: missing\n    path: absent\nagents: [codex]\n", want: "source directory"},
 	}
 
 	for _, test := range tests {

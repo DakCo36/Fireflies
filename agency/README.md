@@ -1,6 +1,6 @@
 # Agency
 
-Agent instruction과 skill source를 Claude, Codex, Antigravity, OpenCode, Pi runtime에 동기화하는 TUI입니다.
+Agent rule과 skill source를 Claude, Codex, Antigravity, OpenCode, Pi runtime에 동기화하는 TUI입니다.
 
 ## 설치 및 실행
 
@@ -26,11 +26,11 @@ mise exec -- go run ./cmd/agency
 ## 설정
 
 ```yaml
-instructions:
+rules:
   - name: workspace
-    path: Dakco/NightWatch/NightWatch/Settings/Agent/Instructions
+    path: Dakco/NightWatch/NightWatch/Settings/Agent/Rules
   - name: company
-    path: /absolute/path/to/Instructions
+    path: /absolute/path/to/Rules
 
 skills:
   - name: personal
@@ -46,13 +46,13 @@ agents:
   - pi
 ```
 
-`instructions`와 `skills`는 빈 배열이어도 됩니다. `agents`에는 최소 하나의 지원 agent가 필요합니다. 상대 path는 `$HOME`을 기준으로 해석합니다.
+`rules`와 `skills`는 빈 배열이어도 됩니다. `agents`에는 최소 하나의 지원 agent가 필요합니다. 상대 path는 `$HOME`을 기준으로 해석합니다.
 
 같은 source 목록에서 name, 동일 path, 부모·자식 path는 중복될 수 없습니다. 선언한 source directory가 없으면 validation error로 종료합니다.
 
-## Instruction source
+## Rule source
 
-Instruction source는 개별 Markdown 파일과 YAML frontmatter로 관리합니다.
+Rule source는 개별 Markdown 파일과 YAML frontmatter로 관리합니다.
 
 ```markdown
 ---
@@ -68,13 +68,13 @@ description: Use when creating branches, commits, or merge requests.
 TUI에는 `workspace::Git Convention`처럼 source namespace를 표시합니다. Agent runtime에는 title, description, source absolute path를 index로 동기화합니다.
 
 ```markdown
-<!-- agency:instructions:start -->
+<!-- agency:rules:start -->
 # Git Convention
 
 Use when creating branches, commits, or merge requests.
 
-Read [Git Convention](/absolute/path/Instructions/git-convention.md).
-<!-- agency:instructions:end -->
+Read [Git Convention](/absolute/path/Rules/git-convention.md).
+<!-- agency:rules:end -->
 ```
 
 ## Skill source
@@ -82,3 +82,13 @@ Read [Git Convention](/absolute/path/Instructions/git-convention.md).
 TUI에는 `mattpocock:deploy`처럼 source namespace를 표시하고 runtime에는 `deploy`로 복사합니다. 같은 이름을 가진 여러 source skill은 서로 다른 agent에 설치할 수 있습니다. 같은 agent에서 provider를 바꾸면 기존 runtime skill을 확인 후 overwrite합니다.
 
 Skill directory명과 `SKILL.md` frontmatter의 `name`은 같아야 합니다. 다르면 invalid 상태로 표시되며 복사할 수 없습니다.
+
+## TUI
+
+상단의 `Agents`, `Rules`, `Skills`는 책임이 분리되어 있습니다.
+
+- `Rules`: 설정된 Rule source의 파일을 조회, 생성, 수정, 이름 변경, 삭제합니다.
+- `Skills`: 설정된 Skill source의 bundle을 조회, 생성, 수정, 이름 변경, 삭제합니다.
+- `Agents`: 선택한 Agent에 Rule과 Skill을 적용하고 runtime 상태를 비교하거나 제거합니다. `Usage`는 이후 사용량 수집 기능을 위한 영역입니다.
+
+`Rules`와 `Skills`에서 `n`으로 새 source 항목을 만들고, `Enter`로 action을 선택합니다. 수정은 `$VISUAL`, 없으면 `$EDITOR`를 사용합니다. `v`는 선택 항목을 빠르게 열고 `R`은 어느 화면에서든 source와 runtime 상태를 다시 읽습니다.

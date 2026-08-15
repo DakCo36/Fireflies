@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/tui"
@@ -16,52 +17,310 @@ import (
 func TestModelShowsConfiguredAgentsWithoutInstallationDetection(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	view := model.View().Content
-	for _, value := range []string{"Agency (0.0.1)", "Agent", "Skills", "Instruction Path", "Sections", "Codex"} {
+	for _, value := range []string{"Agency (0.0.1)", "Agents", "Rules", "Skills", "Rule Path", "Codex"} {
 		if !strings.Contains(view, value) {
 			t.Fatalf("Agent view missing %q:\n%s", value, view)
 		}
 	}
 }
 
-func TestModelShowsSingleNamespacedSkillsTable(t *testing.T) {
+func TestModelShowsSkillSourceCatalogWithoutAgentState(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyTab))
 	view := model.View().Content
-	for _, value := range []string{"Skills — 1 sources", "personal:example", "Codex", "missing"} {
+	for _, value := range []string{"Skills — 1 sources", "personal:example", "Valid"} {
 		if !strings.Contains(view, value) {
 			t.Fatalf("Skills view missing %q:\n%s", value, view)
 		}
 	}
-}
-
-func TestModelShowsNamespacedInstructionAndCopiesIt(t *testing.T) {
-	agency := testAgency(t)
-	model := sizedModel(t, agency)
-	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "workspace::Language") {
-		t.Fatalf("instruction namespace missing:\n%s", model.View().Content)
-	}
-	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "copy") {
-		t.Fatalf("instruction action missing copy:\n%s", model.View().Content)
-	}
-	model = update(model, key(tea.KeyEnter))
-	content, err := os.ReadFile(agency.Config.Agents[0].InstructionPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, value := range []string{"<!-- agency:instructions:start -->", "# Language", "Read [Language]("} {
-		if !strings.Contains(string(content), value) {
-			t.Fatalf("runtime instruction missing %q:\n%s", value, content)
+	for _, value := range []string{"Codex", "missing", "overwrite", "extra"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("Skill source view contains Agent state %q:\n%s", value, view)
 		}
 	}
 }
 
-func TestModelCopiesMissingSkillFromSelectedAgentCell(t *testing.T) {
+func TestModelOpensSkillSourceManagementActions(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyEnter))
+	view := model.View().Content
+	for _, value := range []string{"edit source", "view source", "rename", "delete source"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("Skill source action missing %q:\n%s", value, view)
+		}
+	}
+}
+
+func TestModelCreatesSkillSourceInConfiguredDirectory(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key('n'))
+	for _, character := range "code-review" {
+		model = update(model, key(character))
+	}
+	model = update(model, key(tea.KeyEnter))
+	path := filepath.Join(agency.Config.SkillSources[0].Path, "code-review", "SKILL.md")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("created Skill missing: %v", err)
+	}
+	if len(agency.Skills.SourceRows()) != 2 {
+		t.Fatalf("Skill catalog did not reload: %#v", agency.Skills.SourceRows())
+	}
+}
+
+func TestModelViewsSelectedSkillSourceWithV(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key('v'))
+	if view := model.View().Content; !strings.Contains(view, "description: Test skill") {
+		t.Fatalf("Skill source pager missing content:\n%s", view)
+	}
+}
+
+func TestModelRenamesSkillSourceBundle(t *testing.T) {
+	agency := testAgency(t)
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyRight))
+	model = update(model, key(tea.KeyRight))
+	model = update(model, key(tea.KeyEnter))
+	for _, character := range "renamed-skill" {
+		model = update(model, key(character))
+	}
+	model = update(model, key(tea.KeyEnter))
+	path := filepath.Join(agency.Config.SkillSources[0].Path, "renamed-skill", "SKILL.md")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("renamed Skill missing: %v", err)
+	}
+	if !strings.Contains(string(content), "name: renamed-skill") {
+		t.Fatalf("renamed Skill frontmatter = %q", content)
+	}
+}
+
+func TestModelConfirmsAndDeletesSkillSourceBundle(t *testing.T) {
+	agency := testAgency(t)
+	path := filepath.Join(agency.Config.SkillSources[0].Path, "example")
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyEnter))
+	for range 3 {
+		model = update(model, key(tea.KeyRight))
+	}
+	model = update(model, key(tea.KeyEnter))
+	if !strings.Contains(model.View().Content, "Delete Skill source") {
+		t.Fatalf("Skill source delete confirmation missing:\n%s", model.View().Content)
+	}
+	model = update(model, key('y'))
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("Skill source still exists: %v", err)
+	}
+	if len(agency.Skills.SourceRows()) != 0 {
+		t.Fatalf("Skill catalog did not reload: %#v", agency.Skills.SourceRows())
+	}
+}
+
+func TestModelShowsRuleSourceCatalogWithoutAgentState(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key(tea.KeyTab))
+	view := model.View().Content
+	for _, value := range []string{"Rules — 1 sources", "workspace::Language", "Valid"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("Rule source view missing %q:\n%s", value, view)
+		}
+	}
+	for _, value := range []string{"Codex", "Missing", "Synced", "Stale"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("Rule source view contains Agent state %q:\n%s", value, view)
+		}
+	}
+}
+
+func TestModelNavigatesRuleSourceCatalog(t *testing.T) {
+	agency := testAgency(t)
+	writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyDown))
+	model = update(model, key(tea.KeyEnter))
+	for range 3 {
+		model = update(model, key(tea.KeyRight))
+	}
+	model = update(model, key(tea.KeyEnter))
+	if !strings.Contains(model.View().Content, "testing.md") {
+		t.Fatalf("second Rule source was not selected:\n%s", model.View().Content)
+	}
+}
+
+func TestModelOpensRuleSourceManagementActions(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyEnter))
+	view := model.View().Content
+	for _, value := range []string{"edit source", "view source", "rename", "delete source"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("Rule source action missing %q:\n%s", value, view)
+		}
+	}
+}
+
+func TestModelViewsSelectedRuleSourceWithV(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key('v'))
+	if !strings.Contains(model.View().Content, "description: Use before choosing response language") {
+		t.Fatalf("Rule source pager missing content:\n%s", model.View().Content)
+	}
+}
+
+func TestModelLaunchesConfiguredEditorForRuleSource(t *testing.T) {
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "true")
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyEnter))
+	updated, command := model.Update(key(tea.KeyEnter))
+	if command == nil {
+		t.Fatal("edit source returned no command")
+	}
+	_ = updated
+}
+
+func TestModelRenamesRuleSourceAndReloadsCatalog(t *testing.T) {
+	agency := testAgency(t)
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyRight))
+	model = update(model, key(tea.KeyRight))
+	model = update(model, key(tea.KeyEnter))
+	for _, character := range "renamed.md" {
+		model = update(model, key(character))
+	}
+	model = update(model, key(tea.KeyEnter))
+	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "renamed.md")); err != nil {
+		t.Fatalf("renamed Rule missing: %v", err)
+	}
+	if agency.Rules[0].Filename != "renamed.md" {
+		t.Fatalf("Rule catalog did not reload: %#v", agency.Rules[0])
+	}
+}
+
+func TestModelCreatesRuleSourceInConfiguredDirectory(t *testing.T) {
+	agency := testAgency(t)
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key('n'))
+	for _, character := range "new-rule.md" {
+		model = update(model, key(character))
+	}
+	model = update(model, key(tea.KeyEnter))
+	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "new-rule.md")); err != nil {
+		t.Fatalf("created Rule missing: %v", err)
+	}
+	if len(agency.Rules) != 2 || agency.Rules[1].Status != agent.Invalid {
+		t.Fatalf("created Rule was not reloaded as invalid template: %#v", agency.Rules)
+	}
+	if !strings.Contains(model.View().Content, "workspace::new-rule.md") {
+		t.Fatalf("created Rule is not identifiable before title is added:\n%s", model.View().Content)
+	}
+}
+
+func TestModelChoosesConfiguredSourceWhenCreatingRule(t *testing.T) {
+	agency := testAgency(t)
+	secondSource := filepath.Join(t.TempDir(), "Rules")
+	if err := os.MkdirAll(secondSource, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agency.Config.RuleSources = append(agency.Config.RuleSources, config.NamedPath{Name: "company", Path: secondSource})
+	loaded, err := app.Load(agency.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := sizedModel(t, loaded)
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key('n'))
+	model = update(model, key(tea.KeyRight))
+	model = update(model, key(tea.KeyEnter))
+	for _, character := range "company-rule.md" {
+		model = update(model, key(character))
+	}
+	model = update(model, key(tea.KeyEnter))
+
+	if _, err := os.Stat(filepath.Join(secondSource, "company-rule.md")); err != nil {
+		t.Fatalf("Rule was not created in selected source: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "company-rule.md")); !os.IsNotExist(err) {
+		t.Fatalf("Rule was created in the wrong source: %v", err)
+	}
+}
+
+func TestModelConfirmsAndDeletesRuleSource(t *testing.T) {
+	agency := testAgency(t)
+	path := filepath.Join(agency.Config.RuleSources[0].Path, "language.md")
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyEnter))
+	for range 3 {
+		model = update(model, key(tea.KeyRight))
+	}
+	model = update(model, key(tea.KeyEnter))
+	if !strings.Contains(model.View().Content, "Delete Rule source") {
+		t.Fatalf("Rule source delete confirmation missing:\n%s", model.View().Content)
+	}
+	model = update(model, key('y'))
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("Rule source still exists: %v", err)
+	}
+	if len(agency.Rules) != 0 {
+		t.Fatalf("Rule catalog did not reload: %#v", agency.Rules)
+	}
+}
+
+func TestModelShowsNamespacedRuleAndCopiesIt(t *testing.T) {
+	agency := testAgency(t)
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	if !strings.Contains(model.View().Content, "workspace::Language") {
+		t.Fatalf("rule namespace missing:\n%s", model.View().Content)
+	}
+	model = update(model, key(tea.KeyEnter))
+	if !strings.Contains(model.View().Content, "copy") {
+		t.Fatalf("rule action missing copy:\n%s", model.View().Content)
+	}
+	model = update(model, key(tea.KeyEnter))
+	content, err := os.ReadFile(agency.Config.Agents[0].RulePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"<!-- agency:rules:start -->", "# Language", "Read [Language]("} {
+		if !strings.Contains(string(content), value) {
+			t.Fatalf("runtime rule missing %q:\n%s", value, content)
+		}
+	}
+}
+
+func TestModelCopiesMissingSkillFromSelectedAgent(t *testing.T) {
+	agency := testAgency(t)
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyTab))
+	if view := model.View().Content; !strings.Contains(view, "personal:example") || !strings.Contains(view, "missing") {
+		t.Fatalf("Agent skill view missing source skill:\n%s", view)
+	}
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "copy") {
 		t.Fatalf("skill action missing copy:\n%s", model.View().Content)
@@ -84,8 +343,8 @@ func TestModelConfirmsProviderOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "overwrite") {
 		t.Fatalf("overwrite action missing:\n%s", model.View().Content)
@@ -108,6 +367,7 @@ func TestModelShowsRuntimeOnlySkillAsExtra(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyTab))
 	for _, value := range []string{"manual", "extra"} {
 		if !strings.Contains(model.View().Content, value) {
@@ -124,8 +384,8 @@ func TestModelBlocksInvalidSkillCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyEnter))
 	view := model.View().Content
 	if !strings.Contains(view, "invalid skill") || strings.Contains(view, " copy ") {
@@ -141,13 +401,17 @@ func TestModelViewsDiffsAndDeletesSkill(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyTab))
-	model = update(model, key('v'))
+	model = update(model, key(tea.KeyEnter))
+	for range 3 {
+		model = update(model, key(tea.KeyRight))
+	}
+	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "name: example") {
 		t.Fatalf("source pager missing content:\n%s", model.View().Content)
 	}
 	model = update(model, key('q'))
-	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyRight))
@@ -170,13 +434,13 @@ func TestModelViewsDiffsAndDeletesSkill(t *testing.T) {
 	}
 }
 
-func TestModelDiffsViewsAndDeletesManagedInstruction(t *testing.T) {
+func TestModelDiffsViewsAndDeletesManagedRule(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyEnter))
-	sourcePath := filepath.Join(agency.Config.InstructionSources[0].Path, "language.md")
+	sourcePath := filepath.Join(agency.Config.RuleSources[0].Path, "language.md")
 	content := "---\ntitle: Language\ndescription: Use when choosing response language\n---\n\nKorean\n"
 	if err := os.WriteFile(sourcePath, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
@@ -197,7 +461,7 @@ func TestModelDiffsViewsAndDeletesManagedInstruction(t *testing.T) {
 		"+Use when choosing response language",
 	} {
 		if !strings.Contains(diff, expected) {
-			t.Fatalf("instruction diff missing %q:\n%s", expected, diff)
+			t.Fatalf("rule diff missing %q:\n%s", expected, diff)
 		}
 	}
 	model = update(model, key('q'))
@@ -207,7 +471,7 @@ func TestModelDiffsViewsAndDeletesManagedInstruction(t *testing.T) {
 	}
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "Use before choosing response language") {
-		t.Fatalf("runtime instruction pager missing:\n%s", model.View().Content)
+		t.Fatalf("runtime rule pager missing:\n%s", model.View().Content)
 	}
 	model = update(model, key('q'))
 	model = update(model, key(tea.KeyEnter))
@@ -216,15 +480,15 @@ func TestModelDiffsViewsAndDeletesManagedInstruction(t *testing.T) {
 	}
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "Delete Language") {
-		t.Fatalf("instruction delete confirmation missing:\n%s", model.View().Content)
+		t.Fatalf("rule delete confirmation missing:\n%s", model.View().Content)
 	}
 	model = update(model, key('y'))
-	runtimeContent, err := os.ReadFile(agency.Config.Agents[0].InstructionPath)
+	runtimeContent, err := os.ReadFile(agency.Config.Agents[0].RulePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(runtimeContent), "# Language") {
-		t.Fatalf("managed instruction still exists:\n%s", runtimeContent)
+		t.Fatalf("managed rule still exists:\n%s", runtimeContent)
 	}
 }
 
@@ -237,9 +501,12 @@ func TestModelNavigationReloadAndCancel(t *testing.T) {
 		model = update(model, message)
 	}
 	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyEscape))
-	if !strings.Contains(model.View().Content, "Instruction Path") {
+	if !strings.Contains(model.View().Content, "Rule Path") {
 		t.Fatalf("navigation did not return to Agent view:\n%s", model.View().Content)
 	}
 }
@@ -256,16 +523,16 @@ func TestModelRefreshesEveryPageWithR(t *testing.T) {
 			name:     "Agent",
 			openPage: func(model *tui.Model) *tui.Model { return model },
 			addSource: func(t *testing.T, agency *app.Agency) {
-				writeNamedInstruction(t, filepath.Join(agency.Config.InstructionSources[0].Path, "testing.md"), "Testing")
+				writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
 			},
 			showData: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyEnter)) },
 			want:     "workspace::Testing",
 		},
 		{
-			name:     "Instructions",
-			openPage: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyEnter)) },
+			name:     "Rules",
+			openPage: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyTab)) },
 			addSource: func(t *testing.T, agency *app.Agency) {
-				writeNamedInstruction(t, filepath.Join(agency.Config.InstructionSources[0].Path, "testing.md"), "Testing")
+				writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
 			},
 			showData: func(model *tui.Model) *tui.Model { return model },
 			want:     "workspace::Testing",
@@ -274,17 +541,33 @@ func TestModelRefreshesEveryPageWithR(t *testing.T) {
 			name: "Usage",
 			openPage: func(model *tui.Model) *tui.Model {
 				model = update(model, key(tea.KeyEnter))
+				model = update(model, key(tea.KeyTab))
 				return update(model, key(tea.KeyTab))
 			},
 			addSource: func(t *testing.T, agency *app.Agency) {
-				writeNamedInstruction(t, filepath.Join(agency.Config.InstructionSources[0].Path, "testing.md"), "Testing")
+				writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
 			},
 			showData: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyTab)) },
 			want:     "workspace::Testing",
 		},
 		{
-			name:     "Skills",
-			openPage: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyTab)) },
+			name: "Skills",
+			openPage: func(model *tui.Model) *tui.Model {
+				model = update(model, key(tea.KeyTab))
+				return update(model, key(tea.KeyTab))
+			},
+			addSource: func(t *testing.T, agency *app.Agency) {
+				writeSkill(t, filepath.Join(agency.Config.SkillSources[0].Path, "testing"), "testing", "source")
+			},
+			showData: func(model *tui.Model) *tui.Model { return model },
+			want:     "personal:testing",
+		},
+		{
+			name: "Agent Skills",
+			openPage: func(model *tui.Model) *tui.Model {
+				model = update(model, key(tea.KeyEnter))
+				return update(model, key(tea.KeyTab))
+			},
 			addSource: func(t *testing.T, agency *app.Agency) {
 				writeSkill(t, filepath.Join(agency.Config.SkillSources[0].Path, "testing"), "testing", "source")
 			},
@@ -307,9 +590,26 @@ func TestModelRefreshesEveryPageWithR(t *testing.T) {
 	}
 }
 
+func TestModelShowsRefreshFailure(t *testing.T) {
+	agency := testAgency(t)
+	if err := os.Remove(filepath.Join(agency.Config.RuleSources[0].Path, "language.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(agency.Config.RuleSources[0].Path); err != nil {
+		t.Fatal(err)
+	}
+
+	model := update(sizedModel(t, agency), key('R'))
+	view := model.View().Content
+	if !strings.Contains(view, "Error") || !strings.Contains(view, "no such file or directory") {
+		t.Fatalf("refresh failure is not visible:\n%s", view)
+	}
+}
+
 func TestModelOpensUsagePlaceholder(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyTab))
 	if !strings.Contains(model.View().Content, "Usage data is not available yet") {
 		t.Fatalf("Usage placeholder missing:\n%s", model.View().Content)
@@ -319,6 +619,7 @@ func TestModelOpensUsagePlaceholder(t *testing.T) {
 func TestModelPersistsAndRestoresPrimaryTab(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "agency", "ui-state.json")
 	model := tui.NewModel(testAgency(t), statePath)
+	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyTab))
 	content, err := os.ReadFile(statePath)
 	if err != nil || !strings.Contains(string(content), `"primary_tab": "skills"`) {
@@ -364,21 +665,21 @@ func key(code rune) tea.KeyPressMsg {
 func testAgency(t *testing.T) *app.Agency {
 	t.Helper()
 	root := t.TempDir()
-	instructions := filepath.Join(root, "Instructions")
+	rules := filepath.Join(root, "Rules")
 	skills := filepath.Join(root, "Skills")
-	if err := os.MkdirAll(instructions, 0o755); err != nil {
+	if err := os.MkdirAll(rules, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeInstruction(t, filepath.Join(instructions, "language.md"))
+	writeRule(t, filepath.Join(rules, "language.md"))
 	writeSkill(t, filepath.Join(skills, "example"), "example", "source")
 	loaded, err := app.Load(config.Config{
-		InstructionSources: []config.NamedPath{{Name: "workspace", Path: instructions}},
-		SkillSources:       []config.NamedPath{{Name: "personal", Path: skills}},
+		RuleSources:  []config.NamedPath{{Name: "workspace", Path: rules}},
+		SkillSources: []config.NamedPath{{Name: "personal", Path: skills}},
 		Agents: []config.Agent{{
-			ID:              "codex",
-			Name:            "Codex",
-			SkillPath:       filepath.Join(root, "runtime", "skills"),
-			InstructionPath: filepath.Join(root, "runtime", "AGENTS.md"),
+			ID:        "codex",
+			Name:      "Codex",
+			SkillPath: filepath.Join(root, "runtime", "skills"),
+			RulePath:  filepath.Join(root, "runtime", "AGENTS.md"),
 		}},
 	})
 	if err != nil {
@@ -387,12 +688,12 @@ func testAgency(t *testing.T) *app.Agency {
 	return loaded
 }
 
-func writeInstruction(t *testing.T, path string) {
+func writeRule(t *testing.T, path string) {
 	t.Helper()
-	writeNamedInstruction(t, path, "Language")
+	writeNamedRule(t, path, "Language")
 }
 
-func writeNamedInstruction(t *testing.T, path, title string) {
+func writeNamedRule(t *testing.T, path, title string) {
 	t.Helper()
 	content := "---\ntitle: " + title + "\ndescription: Use before choosing response language\n---\n\nKorean\n"
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {

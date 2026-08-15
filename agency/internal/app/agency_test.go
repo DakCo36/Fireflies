@@ -11,24 +11,24 @@ import (
 
 func TestLoadCombinesConfiguredSourcesAndAgentTargets(t *testing.T) {
 	root := t.TempDir()
-	instructions := filepath.Join(root, "Instructions")
+	rules := filepath.Join(root, "Rules")
 	skills := filepath.Join(root, "Skills")
-	for _, directory := range []string{instructions, skills} {
+	for _, directory := range []string{rules, skills} {
 		if err := os.MkdirAll(directory, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	writeInstruction(t, filepath.Join(instructions, "git.md"), "Git")
+	writeRule(t, filepath.Join(rules, "git.md"), "Git")
 	writeSkill(t, filepath.Join(skills, "review"), "review")
 
 	loaded, err := app.Load(config.Config{
-		InstructionSources: []config.NamedPath{{Name: "workspace", Path: instructions}},
-		SkillSources:       []config.NamedPath{{Name: "personal", Path: skills}},
+		RuleSources:  []config.NamedPath{{Name: "workspace", Path: rules}},
+		SkillSources: []config.NamedPath{{Name: "personal", Path: skills}},
 		Agents: []config.Agent{{
-			ID:              "codex",
-			Name:            "Codex",
-			SkillPath:       filepath.Join(root, "runtime", "skills"),
-			InstructionPath: filepath.Join(root, "runtime", "AGENTS.md"),
+			ID:        "codex",
+			Name:      "Codex",
+			SkillPath: filepath.Join(root, "runtime", "skills"),
+			RulePath:  filepath.Join(root, "runtime", "AGENTS.md"),
 		}},
 	})
 	if err != nil {
@@ -43,31 +43,31 @@ func TestLoadCombinesConfiguredSourcesAndAgentTargets(t *testing.T) {
 	}
 }
 
-func TestReloadRefreshesInstructions(t *testing.T) {
+func TestReloadRefreshesRules(t *testing.T) {
 	root := t.TempDir()
 	skills := filepath.Join(root, "Skills")
-	instructions := filepath.Join(root, "Instructions")
-	for _, directory := range []string{skills, instructions} {
+	rules := filepath.Join(root, "Rules")
+	for _, directory := range []string{skills, rules} {
 		if err := os.MkdirAll(directory, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	path := filepath.Join(instructions, "git.md")
-	writeInstruction(t, path, "Git")
+	path := filepath.Join(rules, "git.md")
+	writeRule(t, path, "Git")
 	loaded, err := app.Load(config.Config{
-		SkillSources:       []config.NamedPath{{Name: "skills", Path: skills}},
-		InstructionSources: []config.NamedPath{{Name: "instructions", Path: instructions}},
+		SkillSources: []config.NamedPath{{Name: "skills", Path: skills}},
+		RuleSources:  []config.NamedPath{{Name: "rules", Path: rules}},
 		Agents: []config.Agent{{
-			ID:              "codex",
-			Name:            "Codex",
-			SkillPath:       filepath.Join(root, "runtime"),
-			InstructionPath: filepath.Join(root, "AGENTS.md"),
+			ID:        "codex",
+			Name:      "Codex",
+			SkillPath: filepath.Join(root, "runtime"),
+			RulePath:  filepath.Join(root, "AGENTS.md"),
 		}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeInstruction(t, path, "Git Workflow")
+	writeRule(t, path, "Git Workflow")
 	if err := loaded.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestReloadRefreshesInstructions(t *testing.T) {
 	}
 }
 
-func writeInstruction(t *testing.T, path, title string) {
+func writeRule(t *testing.T, path, title string) {
 	t.Helper()
 	content := "---\ntitle: " + title + "\ndescription: Use Git\n---\n\nBody\n"
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
