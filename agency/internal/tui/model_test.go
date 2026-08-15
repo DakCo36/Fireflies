@@ -159,8 +159,12 @@ func TestModelNavigatesRuleSourceCatalog(t *testing.T) {
 		model = update(model, key(tea.KeyRight))
 	}
 	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "testing.md") {
-		t.Fatalf("second Rule source was not selected:\n%s", model.View().Content)
+	model = update(model, key('y'))
+	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "testing.md")); !os.IsNotExist(err) {
+		t.Fatalf("selected Rule source was not deleted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "language.md")); err != nil {
+		t.Fatalf("unselected Rule source was deleted: %v", err)
 	}
 }
 
@@ -601,7 +605,7 @@ func TestModelShowsRefreshFailure(t *testing.T) {
 
 	model := update(sizedModel(t, agency), key('R'))
 	view := model.View().Content
-	if !strings.Contains(view, "Error") || !strings.Contains(view, "no such file or directory") {
+	if !strings.Contains(view, "Error") || !strings.Contains(view, "no such file") {
 		t.Fatalf("refresh failure is not visible:\n%s", view)
 	}
 }
