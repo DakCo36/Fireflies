@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
@@ -143,7 +144,7 @@ func TestModelShowsRuleSetsAboveRulesAndMovesFocusWithEnterAndEscape(t *testing.
 
 	model := update(sizedModel(t, loaded), key(tea.KeyTab))
 	view := model.View().Content
-	for _, value := range []string{"Rule Sets", "Name", "Path", "Rules", "Invalid", "workspace", "Rules — workspace", "Language", "language.md", "Valid", "Use before choosing"} {
+	for _, value := range []string{"Rule Sets", "Name", "Path", "Rules", "Invalid", "workspace", "Rules — workspace", "Language", "language.md", "Valid", "Use before choosing response language"} {
 		if !strings.Contains(view, value) {
 			t.Fatalf("Rules view missing %q:\n%s", value, view)
 		}
@@ -152,6 +153,21 @@ func TestModelShowsRuleSetsAboveRulesAndMovesFocusWithEnterAndEscape(t *testing.
 		if strings.Contains(view, value) {
 			t.Fatalf("Rules view contains Agent state %q:\n%s", value, view)
 		}
+	}
+	compactHeaderFound := false
+	for _, line := range strings.Split(ansi.Strip(view), "\n") {
+		pathIndex := strings.Index(line, "Relative Path")
+		statusIndex := strings.Index(line, "Status")
+		if pathIndex >= 0 && statusIndex >= 0 {
+			compactHeaderFound = true
+			if gap := statusIndex - pathIndex - len("Relative Path"); gap != 2 {
+				t.Fatalf("Relative Path to Status gap = %d, want 2:\n%s", gap, view)
+			}
+			break
+		}
+	}
+	if !compactHeaderFound {
+		t.Fatalf("Rule list header missing:\n%s", view)
 	}
 	if !strings.Contains(view, "\x1b[7m workspace") || strings.Contains(view, "\x1b[7m Language") {
 		t.Fatalf("Rule Sets focus is not visually distinct:\n%s", view)

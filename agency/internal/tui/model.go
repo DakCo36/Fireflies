@@ -23,28 +23,32 @@ import (
 )
 
 const (
-	appVersion               = "0.0.1"
-	appLabel                 = "Agency (" + appVersion + ")"
-	headerMinimumGap         = 2
-	defaultWidth             = 80
-	defaultHeight            = 24
-	ruleFound                = "✓"
-	ruleAbsent               = "✗"
-	ruleColumnTitle          = "Rule"
-	ruleNamespace            = "::"
-	ruleTruncationTail       = "..."
-	ruleTextPadding          = 2
-	ruleMinimumWidth         = len(ruleColumnTitle) + ruleTextPadding
-	ruleTruncatedWidth       = len(ruleTruncationTail) + ruleTextPadding
-	ruleTableOverhead        = 6
-	ruleStatusWidth          = 10
-	ruleDescriptionLimit     = 20
-	skillStatusColumnWidth   = 10
-	deleteRuleAction         = "delete rule"
-	overwriteRuleAction      = "overwrite rule"
-	markdownLexer            = "markdown"
-	syntaxHighlightFormatter = "terminal256"
-	syntaxHighlightTheme     = "dracula"
+	appVersion                  = "0.0.1"
+	appLabel                    = "Agency (" + appVersion + ")"
+	headerMinimumGap            = 2
+	defaultWidth                = 80
+	defaultHeight               = 24
+	ruleFound                   = "✓"
+	ruleAbsent                  = "✗"
+	ruleColumnTitle             = "Rule"
+	ruleNamespace               = "::"
+	ruleTruncationTail          = "..."
+	ruleTextPadding             = 2
+	ruleMinimumWidth            = len(ruleColumnTitle) + ruleTextPadding
+	ruleTruncatedWidth          = len(ruleTruncationTail) + ruleTextPadding
+	ruleTableOverhead           = 6
+	ruleStatusWidth             = 10
+	ruleListTitleMaxWidth       = 24
+	ruleListPathMaxWidth        = 32
+	ruleListStatusWidth         = len("Invalid")
+	ruleListDescriptionMinWidth = 20
+	ruleListTableOverhead       = 12
+	skillStatusColumnWidth      = 10
+	deleteRuleAction            = "delete rule"
+	overwriteRuleAction         = "overwrite rule"
+	markdownLexer               = "markdown"
+	syntaxHighlightFormatter    = "terminal256"
+	syntaxHighlightTheme        = "dracula"
 )
 
 var invalidTextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
@@ -496,18 +500,24 @@ func (model *Model) renderRuleSources() string {
 
 	selectedSet := model.selectedRuleSet()
 	rules := model.selectedRuleSetRules()
-	descriptionWidth := ruleDescriptionLimit + len(ruleTruncationTail) + ruleTextPadding
-	availableWidth := max(28, model.width-ruleStatusWidth-descriptionWidth-12)
-	titleWidth := max(14, availableWidth*2/5)
-	pathWidth := max(14, availableWidth-titleWidth)
+	relativePaths := make([]string, len(rules))
+	for index, rule := range rules {
+		relativePaths[index] = rule.Filename
+		if selectedSet != nil {
+			if relative, err := filepath.Rel(selectedSet.Path, rule.SourcePath); err == nil {
+				relativePaths[index] = relative
+			}
+		}
+	}
+	titleWidth, pathWidth, descriptionWidth := ruleListColumnWidths(rules, relativePaths, model.width)
 	ruleColumns := []table.Column{
 		{Title: "Title", Width: titleWidth},
 		{Title: "Relative Path", Width: pathWidth},
-		{Title: "Status", Width: ruleStatusWidth},
+		{Title: "Status", Width: ruleListStatusWidth},
 		{Title: "Description", Width: descriptionWidth},
 	}
 	ruleRows := make([]table.Row, 0, len(rules))
-	for _, rule := range rules {
+	for index, rule := range rules {
 		title := rule.Heading
 		if title == "" {
 			title = rule.Filename
@@ -517,17 +527,11 @@ func (model *Model) renderRuleSources() string {
 			title = invalidTextStyle.Render(title)
 			status = invalidTextStyle.Render(string(agent.Invalid))
 		}
-		relativePath := rule.Filename
-		if selectedSet != nil {
-			if relative, err := filepath.Rel(selectedSet.Path, rule.SourcePath); err == nil {
-				relativePath = relative
-			}
-		}
 		ruleRows = append(ruleRows, table.Row{
 			title,
-			relativePath,
+			relativePaths[index],
 			status,
-			truncateDescription(rule.Description),
+			truncateDescription(rule.Description, descriptionWidth),
 		})
 	}
 	title := "Rules"
@@ -546,6 +550,41 @@ func (model *Model) renderRuleSources() string {
 	)
 }
 
+func ruleListColumnWidths(rules []agent.RuleSummary, relativePaths []string, terminalWidth int) (int, int, int) {
+	minimumTitleWidth := len("Title")
+	titleWidth := minimumTitleWidth
+	for _, rule := range rules {
+		title := rule.Heading
+		if title == "" {
+			title = rule.Filename
+		}
+		titleWidth = max(titleWidth, lipgloss.Width(title))
+	}
+	titleWidth = min(titleWidth, ruleListTitleMaxWidth)
+
+	minimumPathWidth := len("Relative Path")
+	pathWidth := minimumPathWidth
+	for _, relativePath := range relativePaths {
+		pathWidth = max(pathWidth, lipgloss.Width(relativePath))
+	}
+	pathWidth = min(pathWidth, ruleListPathMaxWidth)
+
+	availableWidth := max(
+		minimumTitleWidth+minimumPathWidth+ruleListStatusWidth+ruleListDescriptionMinWidth,
+		terminalWidth-ruleListTableOverhead,
+	)
+	descriptionWidth := availableWidth - titleWidth - pathWidth - ruleListStatusWidth
+	if descriptionWidth < ruleListDescriptionMinWidth {
+		shortage := ruleListDescriptionMinWidth - descriptionWidth
+		pathReduction := min(shortage, pathWidth-minimumPathWidth)
+		pathWidth -= pathReduction
+		shortage -= pathReduction
+		titleWidth -= min(shortage, titleWidth-minimumTitleWidth)
+		descriptionWidth = availableWidth - titleWidth - pathWidth - ruleListStatusWidth
+	}
+	return titleWidth, pathWidth, descriptionWidth
+}
+
 func (model *Model) ruleSetCounts(sourceName string) (int, int) {
 	count := 0
 	invalid := 0
@@ -561,13 +600,9 @@ func (model *Model) ruleSetCounts(sourceName string) (int, int) {
 	return count, invalid
 }
 
-func truncateDescription(description string) string {
+func truncateDescription(description string, width int) string {
 	value := strings.Join(strings.Fields(description), " ")
-	runes := []rune(value)
-	if len(runes) <= ruleDescriptionLimit {
-		return value
-	}
-	return string(runes[:ruleDescriptionLimit]) + "..."
+	return ansi.Truncate(value, width, ruleTruncationTail)
 }
 
 func (model *Model) renderAgentDetail() string {
