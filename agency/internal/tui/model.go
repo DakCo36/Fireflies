@@ -23,27 +23,32 @@ import (
 )
 
 const (
-	appVersion               = "0.0.1"
-	appLabel                 = "Agency (" + appVersion + ")"
-	headerMinimumGap         = 2
-	defaultWidth             = 80
-	defaultHeight            = 24
-	ruleFound                = "✓"
-	ruleAbsent               = "✗"
-	ruleColumnTitle          = "Rule"
-	ruleNamespace            = "::"
-	ruleTruncationTail       = "..."
-	ruleTextPadding          = 2
-	ruleMinimumWidth         = len(ruleColumnTitle) + ruleTextPadding
-	ruleTruncatedWidth       = len(ruleTruncationTail) + ruleTextPadding
-	ruleTableOverhead        = 6
-	ruleStatusWidth          = 10
-	skillStatusColumnWidth   = 10
-	deleteRuleAction         = "delete rule"
-	overwriteRuleAction      = "overwrite rule"
-	markdownLexer            = "markdown"
-	syntaxHighlightFormatter = "terminal256"
-	syntaxHighlightTheme     = "dracula"
+	appVersion                  = "0.0.1"
+	appLabel                    = "Agency (" + appVersion + ")"
+	headerMinimumGap            = 2
+	defaultWidth                = 80
+	defaultHeight               = 24
+	ruleFound                   = "✓"
+	ruleAbsent                  = "✗"
+	ruleColumnTitle             = "Rule"
+	ruleNamespace               = "::"
+	ruleTruncationTail          = "..."
+	ruleTextPadding             = 2
+	ruleMinimumWidth            = len(ruleColumnTitle) + ruleTextPadding
+	ruleTruncatedWidth          = len(ruleTruncationTail) + ruleTextPadding
+	ruleTableOverhead           = 6
+	ruleStatusWidth             = 10
+	ruleListTitleMaxWidth       = 24
+	ruleListPathMaxWidth        = 32
+	ruleListStatusWidth         = len("Invalid")
+	ruleListDescriptionMinWidth = 20
+	ruleListTableOverhead       = 12
+	skillStatusColumnWidth      = 10
+	deleteRuleAction            = "delete rule"
+	overwriteRuleAction         = "overwrite rule"
+	markdownLexer               = "markdown"
+	syntaxHighlightFormatter    = "terminal256"
+	syntaxHighlightTheme        = "dracula"
 )
 
 var invalidTextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
@@ -64,6 +69,13 @@ const (
 	usageTab
 )
 
+type ruleSourceFocus int
+
+const (
+	ruleSetFocus ruleSourceFocus = iota
+	ruleListFocus
+)
+
 type uiState struct {
 	PrimaryTab string `json:"primary_tab"`
 }
@@ -73,38 +85,41 @@ type editorFinishedMsg struct {
 }
 
 type Model struct {
-	agency         *app.Agency
-	statePath      string
-	activeTab      primaryTab
-	detailOpen     bool
-	detailTab      detailTab
-	agentRow       int
-	ruleRow        int
-	sourceRuleRow  int
-	skillRow       int
-	agentSkillRow  int
-	confirmQuit    bool
-	confirmAction  string
-	confirmMessage string
-	actionOpen     bool
-	actionTitle    string
-	actionChoices  []string
-	actionIndex    int
-	actionRow      skills.TableRow
-	actionTarget   string
-	inputOpen      bool
-	inputTitle     string
-	inputAction    string
-	inputError     string
-	inputValue     string
-	inputSource    config.NamedPath
-	pendingCreate  string
-	errorMessage   string
-	pagerOpen      bool
-	pagerTitle     string
-	pager          viewport.Model
-	width          int
-	height         int
+	agency          *app.Agency
+	statePath       string
+	activeTab       primaryTab
+	detailOpen      bool
+	detailTab       detailTab
+	agentRow        int
+	ruleRow         int
+	ruleSetRow      int
+	sourceRuleRow   int
+	ruleFocus       ruleSourceFocus
+	skillRow        int
+	agentSkillRow   int
+	confirmQuit     bool
+	confirmAction   string
+	confirmMessage  string
+	actionOpen      bool
+	actionTitle     string
+	actionChoices   []string
+	actionIndex     int
+	actionRow       skills.TableRow
+	actionTarget    string
+	inputOpen       bool
+	inputTitle      string
+	inputAction     string
+	inputError      string
+	inputValue      string
+	inputSource     config.NamedPath
+	pendingCreate   string
+	pendingRuleEdit *agent.RuleEdit
+	errorMessage    string
+	pagerOpen       bool
+	pagerTitle      string
+	pager           viewport.Model
+	width           int
+	height          int
 }
 
 func NewModel(agency *app.Agency, statePath string) *Model {
@@ -221,12 +236,21 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == agentSkillsTab {
 				model.openAgentSkillAction()
 			} else if model.activeTab == ruleSourcesTab {
-				model.openRuleSourceAction()
+				if model.ruleFocus == ruleSetFocus {
+					if len(model.selectedRuleSetRules()) > 0 {
+						model.ruleFocus = ruleListFocus
+						model.sourceRuleRow = 0
+					}
+				} else {
+					return model, model.beginRuleSourceEdit()
+				}
 			} else if model.activeTab == skillsTab {
 				model.openSkillSourceAction()
 			}
 		case "esc":
-			if model.detailOpen {
+			if model.activeTab == ruleSourcesTab && model.ruleFocus == ruleListFocus {
+				model.ruleFocus = ruleSetFocus
+			} else if model.detailOpen {
 				model.detailOpen = false
 			} else {
 				model.confirmQuit = true
@@ -240,9 +264,36 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case "v":
 			model.openSelectedContent()
 		case "n":
-			model.beginSourceCreate()
+			if model.activeTab == skillsTab {
+				model.beginSourceCreate()
+			}
+		case "d":
+			if model.activeTab == ruleSourcesTab && model.ruleFocus == ruleListFocus {
+				if rule := model.selectedSourceRule(); rule != nil {
+					model.confirmAction = "delete rule source"
+					model.confirmMessage = "Delete Rule source " + rule.SourcePath + "?"
+				}
+			}
 		}
 	case editorFinishedMsg:
+		if model.pendingRuleEdit != nil {
+			edit := model.pendingRuleEdit
+			model.pendingRuleEdit = nil
+			if message.err != nil {
+				if rollbackErr := model.agency.CancelRuleEdit(edit); rollbackErr != nil {
+					model.errorMessage = message.err.Error() + "; rollback Rule edit: " + rollbackErr.Error()
+				} else {
+					model.errorMessage = message.err.Error()
+				}
+				return model, nil
+			}
+			if err := model.agency.CompleteRuleEdit(edit); err != nil {
+				model.errorMessage = err.Error()
+				return model, nil
+			}
+			model.clampSelections()
+			return model, nil
+		}
 		if message.err != nil {
 			model.errorMessage = message.err.Error()
 			return model, nil
@@ -420,22 +471,138 @@ func (model *Model) renderAgent() string {
 }
 
 func (model *Model) renderRuleSources() string {
-	columns := []table.Column{
-		{Title: "Rule", Width: ruleColumnWidth(model.agency.Rules, model.width)},
-		{Title: "Status", Width: ruleStatusWidth},
+	setColumns := []table.Column{
+		{Title: "Name", Width: 16},
+		{Title: "Path", Width: max(12, model.width-52)},
+		{Title: "Rules", Width: 7},
+		{Title: "Invalid", Width: 9},
 	}
-	rows := make([]table.Row, 0, len(model.agency.Rules))
-	for _, rule := range model.agency.Rules {
-		name := ruleDisplayName(rule)
+	setRows := make([]table.Row, 0, len(model.agency.Config.RuleSources))
+	for _, source := range model.agency.Config.RuleSources {
+		ruleCount, invalidCount := model.ruleSetCounts(source.Name)
+		setRows = append(setRows, table.Row{
+			source.Name,
+			displayPath(source.Path),
+			fmt.Sprint(ruleCount),
+			fmt.Sprint(invalidCount),
+		})
+	}
+	setHeight := min(max(6, len(setRows)+4), max(6, model.height/3))
+	sets := renderTableWithFocus(
+		"Rule Sets",
+		setColumns,
+		setRows,
+		model.ruleSetRow,
+		model.width,
+		setHeight,
+		model.ruleFocus == ruleSetFocus,
+	)
+
+	selectedSet := model.selectedRuleSet()
+	rules := model.selectedRuleSetRules()
+	relativePaths := make([]string, len(rules))
+	for index, rule := range rules {
+		relativePaths[index] = rule.Filename
+		if selectedSet != nil {
+			if relative, err := filepath.Rel(selectedSet.Path, rule.SourcePath); err == nil {
+				relativePaths[index] = relative
+			}
+		}
+	}
+	titleWidth, pathWidth, descriptionWidth := ruleListColumnWidths(rules, relativePaths, model.width)
+	ruleColumns := []table.Column{
+		{Title: "Title", Width: titleWidth},
+		{Title: "Relative Path", Width: pathWidth},
+		{Title: "Status", Width: ruleListStatusWidth},
+		{Title: "Description", Width: descriptionWidth},
+	}
+	ruleRows := make([]table.Row, 0, len(rules))
+	for index, rule := range rules {
+		title := rule.Heading
+		if title == "" {
+			title = rule.Filename
+		}
 		status := "Valid"
 		if rule.Status == agent.Invalid {
-			name = invalidTextStyle.Render(name)
+			title = invalidTextStyle.Render(title)
 			status = invalidTextStyle.Render(string(agent.Invalid))
 		}
-		rows = append(rows, table.Row{name, status})
+		ruleRows = append(ruleRows, table.Row{
+			title,
+			relativePaths[index],
+			status,
+			truncateDescription(rule.Description, descriptionWidth),
+		})
 	}
-	title := fmt.Sprintf("Rules — %d sources", len(model.agency.Config.RuleSources))
-	return renderTable(title, columns, rows, model.sourceRuleRow, model.width, model.height-2)
+	title := "Rules"
+	if selectedSet != nil {
+		title += " — " + selectedSet.Name
+	}
+	ruleHeight := max(6, model.height-2-lipgloss.Height(sets)-1)
+	return sets + "\n" + renderTableWithFocus(
+		title,
+		ruleColumns,
+		ruleRows,
+		model.sourceRuleRow,
+		model.width,
+		ruleHeight,
+		model.ruleFocus == ruleListFocus,
+	)
+}
+
+func ruleListColumnWidths(rules []agent.RuleSummary, relativePaths []string, terminalWidth int) (int, int, int) {
+	minimumTitleWidth := len("Title")
+	titleWidth := minimumTitleWidth
+	for _, rule := range rules {
+		title := rule.Heading
+		if title == "" {
+			title = rule.Filename
+		}
+		titleWidth = max(titleWidth, lipgloss.Width(title))
+	}
+	titleWidth = min(titleWidth, ruleListTitleMaxWidth)
+
+	minimumPathWidth := len("Relative Path")
+	pathWidth := minimumPathWidth
+	for _, relativePath := range relativePaths {
+		pathWidth = max(pathWidth, lipgloss.Width(relativePath))
+	}
+	pathWidth = min(pathWidth, ruleListPathMaxWidth)
+
+	availableWidth := max(
+		minimumTitleWidth+minimumPathWidth+ruleListStatusWidth+ruleListDescriptionMinWidth,
+		terminalWidth-ruleListTableOverhead,
+	)
+	descriptionWidth := availableWidth - titleWidth - pathWidth - ruleListStatusWidth
+	if descriptionWidth < ruleListDescriptionMinWidth {
+		shortage := ruleListDescriptionMinWidth - descriptionWidth
+		pathReduction := min(shortage, pathWidth-minimumPathWidth)
+		pathWidth -= pathReduction
+		shortage -= pathReduction
+		titleWidth -= min(shortage, titleWidth-minimumTitleWidth)
+		descriptionWidth = availableWidth - titleWidth - pathWidth - ruleListStatusWidth
+	}
+	return titleWidth, pathWidth, descriptionWidth
+}
+
+func (model *Model) ruleSetCounts(sourceName string) (int, int) {
+	count := 0
+	invalid := 0
+	for _, rule := range model.agency.Rules {
+		if rule.SourceName != sourceName {
+			continue
+		}
+		count++
+		if rule.Status == agent.Invalid {
+			invalid++
+		}
+	}
+	return count, invalid
+}
+
+func truncateDescription(description string, width int) string {
+	value := strings.Join(strings.Fields(description), " ")
+	return ansi.Truncate(value, width, ruleTruncationTail)
 }
 
 func (model *Model) renderAgentDetail() string {
@@ -552,15 +719,23 @@ func (model *Model) renderSkillSources() string {
 }
 
 func renderTable(title string, columns []table.Column, rows []table.Row, selected, width, height int) string {
+	return renderTableWithFocus(title, columns, rows, selected, width, height, true)
+}
+
+func renderTableWithFocus(title string, columns []table.Column, rows []table.Row, selected, width, height int, focused bool) string {
 	styles := table.DefaultStyles()
 	styles.Header = styles.Header.Foreground(lipgloss.Cyan).Bold(true)
-	styles.Selected = lipgloss.NewStyle().Reverse(true)
+	if focused {
+		styles.Selected = lipgloss.NewStyle().Reverse(true)
+	} else {
+		styles.Selected = lipgloss.NewStyle()
+	}
 	model := table.New(
 		table.WithColumns(columns),
 		table.WithRows(rows),
 		table.WithWidth(max(1, width-2)),
 		table.WithHeight(max(2, height-2)),
-		table.WithFocused(true),
+		table.WithFocused(focused),
 		table.WithStyles(styles),
 	)
 	model.SetCursor(selected)
@@ -605,22 +780,33 @@ func (model *Model) selectedAgentExists() bool {
 	return model.agentRow >= 0 && model.agentRow < len(model.agency.Agents.Items)
 }
 
-func (model *Model) openRuleSourceAction() {
-	if model.sourceRuleRow < 0 || model.sourceRuleRow >= len(model.agency.Rules) {
-		return
-	}
-	rule := model.agency.Rules[model.sourceRuleRow]
-	model.actionOpen = true
-	model.actionTitle = ruleDisplayName(rule)
-	model.actionChoices = []string{"edit", "delete", "cancel"}
-	model.actionIndex = 0
-}
-
 func (model *Model) selectedSourceRule() *agent.RuleSummary {
-	if model.sourceRuleRow < 0 || model.sourceRuleRow >= len(model.agency.Rules) {
+	rules := model.selectedRuleSetRules()
+	if model.sourceRuleRow < 0 || model.sourceRuleRow >= len(rules) {
 		return nil
 	}
-	return &model.agency.Rules[model.sourceRuleRow]
+	return &rules[model.sourceRuleRow]
+}
+
+func (model *Model) selectedRuleSet() *config.NamedPath {
+	if model.ruleSetRow < 0 || model.ruleSetRow >= len(model.agency.Config.RuleSources) {
+		return nil
+	}
+	return &model.agency.Config.RuleSources[model.ruleSetRow]
+}
+
+func (model *Model) selectedRuleSetRules() []agent.RuleSummary {
+	selected := model.selectedRuleSet()
+	if selected == nil {
+		return nil
+	}
+	rules := make([]agent.RuleSummary, 0)
+	for _, rule := range model.agency.Rules {
+		if rule.SourceName == selected.Name {
+			rules = append(rules, rule)
+		}
+	}
+	return rules
 }
 
 func (model *Model) openSkillSourceAction() {
@@ -693,9 +879,6 @@ func (model *Model) executeAction(choice string) tea.Cmd {
 		model.selectCreateSource(choice)
 		return nil
 	}
-	if model.activeTab == ruleSourcesTab {
-		return model.executeRuleSourceAction(choice)
-	}
 	if model.activeTab == skillsTab {
 		return model.executeSkillSourceAction(choice)
 	}
@@ -737,28 +920,20 @@ func (model *Model) executeAction(choice string) tea.Cmd {
 }
 
 func (model *Model) beginSourceCreate() {
-	var kind string
-	var sources []config.NamedPath
-	switch model.activeTab {
-	case ruleSourcesTab:
-		kind = "rule"
-		sources = model.agency.Config.RuleSources
-	case skillsTab:
-		kind = "skill"
-		sources = model.agency.Config.SkillSources
-	default:
+	if model.activeTab != skillsTab {
 		return
 	}
+	sources := model.agency.Config.SkillSources
 	if len(sources) == 0 {
 		return
 	}
 	if len(sources) == 1 {
-		model.openCreateInput(kind, sources[0])
+		model.openSkillCreateInput(sources[0])
 		return
 	}
-	model.pendingCreate = kind
+	model.pendingCreate = "skill"
 	model.actionOpen = true
-	model.actionTitle = "Choose " + sourceKindLabel(kind) + " source"
+	model.actionTitle = "Choose Skill source"
 	model.actionChoices = make([]string, 0, len(sources)+1)
 	for _, source := range sources {
 		model.actionChoices = append(model.actionChoices, source.Name)
@@ -768,51 +943,21 @@ func (model *Model) beginSourceCreate() {
 }
 
 func (model *Model) selectCreateSource(choice string) {
-	kind := model.pendingCreate
 	model.pendingCreate = ""
 	if choice == "cancel" {
 		return
 	}
-	var sources []config.NamedPath
-	if kind == "rule" {
-		sources = model.agency.Config.RuleSources
-	} else {
-		sources = model.agency.Config.SkillSources
-	}
-	for _, source := range sources {
+	for _, source := range model.agency.Config.SkillSources {
 		if source.Name == choice {
-			model.openCreateInput(kind, source)
+			model.openSkillCreateInput(source)
 			return
 		}
 	}
 }
 
-func (model *Model) openCreateInput(kind string, source config.NamedPath) {
+func (model *Model) openSkillCreateInput(source config.NamedPath) {
 	model.inputSource = source
-	title := "Create " + sourceKindLabel(kind) + " source in " + source.Name
-	model.openInput(title, "create "+kind, "")
-}
-
-func sourceKindLabel(kind string) string {
-	if kind == "rule" {
-		return "Rule"
-	}
-	return "Skill"
-}
-
-func (model *Model) executeRuleSourceAction(choice string) tea.Cmd {
-	rule := model.selectedSourceRule()
-	if rule == nil {
-		return nil
-	}
-	switch choice {
-	case "edit":
-		return model.openEditor(rule.SourcePath)
-	case "delete":
-		model.confirmAction = "delete rule source"
-		model.confirmMessage = "Delete Rule source " + rule.SourcePath + "?"
-	}
-	return nil
+	model.openInput("Create Skill source in "+source.Name, "create skill", "")
 }
 
 func (model *Model) executeSkillSourceAction(choice string) tea.Cmd {
@@ -841,6 +986,20 @@ func (model *Model) openEditor(path string) tea.Cmd {
 	})
 }
 
+func (model *Model) beginRuleSourceEdit() tea.Cmd {
+	rule := model.selectedSourceRule()
+	if rule == nil {
+		return nil
+	}
+	edit, err := model.agency.BeginRuleEdit(*rule)
+	if err != nil {
+		model.errorMessage = err.Error()
+		return nil
+	}
+	model.pendingRuleEdit = edit
+	return model.openEditor(rule.SourcePath)
+}
+
 func (model *Model) openInput(title, action, value string) {
 	model.inputOpen = true
 	model.inputTitle = title
@@ -853,8 +1012,6 @@ func (model *Model) submitInput() tea.Cmd {
 	value := strings.TrimSpace(model.inputValue)
 	var err error
 	switch model.inputAction {
-	case "create rule":
-		_, err = agent.CreateSourceRule(model.inputSource, value)
 	case "rename skill":
 		if row := model.selectedSourceSkill(); row != nil {
 			_, err = model.agency.Skills.RenameSourceSkill(*row, value)
@@ -1205,7 +1362,12 @@ func (model *Model) moveDown() {
 		return
 	}
 	if model.activeTab == ruleSourcesTab {
-		model.sourceRuleRow = nextIndex(model.sourceRuleRow, len(model.agency.Rules))
+		if model.ruleFocus == ruleSetFocus {
+			model.ruleSetRow = nextIndex(model.ruleSetRow, len(model.agency.Config.RuleSources))
+			model.sourceRuleRow = 0
+		} else {
+			model.sourceRuleRow = nextIndex(model.sourceRuleRow, len(model.selectedRuleSetRules()))
+		}
 		return
 	}
 	model.skillRow = nextIndex(model.skillRow, len(model.agency.Skills.SourceRows()))
@@ -1223,7 +1385,12 @@ func (model *Model) moveUp() {
 		return
 	}
 	if model.activeTab == ruleSourcesTab {
-		model.sourceRuleRow = max(0, model.sourceRuleRow-1)
+		if model.ruleFocus == ruleSetFocus {
+			model.ruleSetRow = max(0, model.ruleSetRow-1)
+			model.sourceRuleRow = 0
+		} else {
+			model.sourceRuleRow = max(0, model.sourceRuleRow-1)
+		}
 		return
 	}
 	model.skillRow = max(0, model.skillRow-1)
@@ -1237,7 +1404,8 @@ func (model *Model) clampSelections() {
 			model.agentSkillRow = clampIndex(model.agentSkillRow, len(rows))
 		}
 	}
-	model.sourceRuleRow = clampIndex(model.sourceRuleRow, len(model.agency.Rules))
+	model.ruleSetRow = clampIndex(model.ruleSetRow, len(model.agency.Config.RuleSources))
+	model.sourceRuleRow = clampIndex(model.sourceRuleRow, len(model.selectedRuleSetRules()))
 	model.skillRow = clampIndex(model.skillRow, len(model.agency.Skills.SourceRows()))
 }
 

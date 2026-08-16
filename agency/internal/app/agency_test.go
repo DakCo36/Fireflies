@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 )
@@ -73,6 +74,52 @@ func TestReloadRefreshesRules(t *testing.T) {
 	}
 	if got := loaded.Agents.Items[0].Summaries[0].Heading; got != "Git Workflow" {
 		t.Fatalf("reloaded heading = %q", got)
+	}
+}
+
+func TestCompleteRuleEditReloadsRenamedRuleAndAgentStatus(t *testing.T) {
+	root := t.TempDir()
+	rules := filepath.Join(root, "Rules")
+	skills := filepath.Join(root, "Skills")
+	for _, directory := range []string{rules, skills} {
+		if err := os.MkdirAll(directory, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldPath := filepath.Join(rules, "git.md")
+	writeRule(t, oldPath, "Git")
+	loaded, err := app.Load(config.Config{
+		RuleSources: []config.NamedPath{{Name: "rules", Path: rules}},
+		Agents: []config.Agent{{
+			ID:        "codex",
+			Name:      "Codex",
+			SkillPath: filepath.Join(root, "runtime", "skills"),
+			RulePath:  filepath.Join(root, "runtime", "AGENTS.md"),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.SyncRule(loaded.Agents.Items[0], loaded.Agents.Items[0].Summaries[0], false); err != nil {
+		t.Fatal(err)
+	}
+	if err := loaded.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	edit, err := loaded.BeginRuleEdit(loaded.Rules[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRule(t, oldPath, "Git Workflow")
+	if err := loaded.CompleteRuleEdit(edit); err != nil {
+		t.Fatalf("CompleteRuleEdit() error = %v", err)
+	}
+	if len(loaded.Rules) != 1 || loaded.Rules[0].Filename != "git-workflow.md" {
+		t.Fatalf("Rules = %#v", loaded.Rules)
+	}
+	summary := loaded.Agents.Items[0].Summaries[0]
+	if summary.Status != agent.Stale || summary.Registration != agent.Registered {
+		t.Fatalf("Agent Rule = %#v", summary)
 	}
 }
 

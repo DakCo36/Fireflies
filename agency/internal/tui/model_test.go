@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
-	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/tui"
@@ -129,20 +129,64 @@ func TestModelConfirmsAndDeletesSkillSourceBundle(t *testing.T) {
 	}
 }
 
-func TestModelShowsRuleSourceCatalogWithoutAgentState(t *testing.T) {
-	model := sizedModel(t, testAgency(t))
-	model = update(model, key(tea.KeyTab))
+func TestModelShowsRuleSetsAboveRulesAndMovesFocusWithEnterAndEscape(t *testing.T) {
+	agency := testAgency(t)
+	companyRules := filepath.Join(t.TempDir(), "CompanyRules")
+	if err := os.MkdirAll(companyRules, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeNamedRule(t, filepath.Join(companyRules, "code-style.md"), "Code Style")
+	agency.Config.RuleSources = append(agency.Config.RuleSources, config.NamedPath{Name: "company", Path: companyRules})
+	loaded, err := app.Load(agency.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := update(sizedModel(t, loaded), key(tea.KeyTab))
 	view := model.View().Content
-	for _, value := range []string{"Rules — 1 sources", "workspace::Language", "Valid"} {
+	for _, value := range []string{"Rule Sets", "Name", "Path", "Rules", "Invalid", "workspace", "Rules — workspace", "Language", "language.md", "Valid", "Use before choosing response language"} {
 		if !strings.Contains(view, value) {
-			t.Fatalf("Rule source view missing %q:\n%s", value, view)
+			t.Fatalf("Rules view missing %q:\n%s", value, view)
 		}
 	}
 	for _, value := range []string{"Codex", "Missing", "Synced", "Stale"} {
 		if strings.Contains(view, value) {
-			t.Fatalf("Rule source view contains Agent state %q:\n%s", value, view)
+			t.Fatalf("Rules view contains Agent state %q:\n%s", value, view)
 		}
 	}
+	compactHeaderFound := false
+	for _, line := range strings.Split(ansi.Strip(view), "\n") {
+		pathIndex := strings.Index(line, "Relative Path")
+		statusIndex := strings.Index(line, "Status")
+		if pathIndex >= 0 && statusIndex >= 0 {
+			compactHeaderFound = true
+			if gap := statusIndex - pathIndex - len("Relative Path"); gap != 2 {
+				t.Fatalf("Relative Path to Status gap = %d, want 2:\n%s", gap, view)
+			}
+			break
+		}
+	}
+	if !compactHeaderFound {
+		t.Fatalf("Rule list header missing:\n%s", view)
+	}
+	if !strings.Contains(view, "\x1b[7m workspace") || strings.Contains(view, "\x1b[7m Language") {
+		t.Fatalf("Rule Sets focus is not visually distinct:\n%s", view)
+	}
+
+	model = update(model, key(tea.KeyDown))
+	model = update(model, key(tea.KeyEnter))
+	if view = model.View().Content; !strings.Contains(view, "Rules — company") || !strings.Contains(view, "Code Style") {
+		t.Fatalf("selected Rule Set did not filter Rules:\n%s", view)
+	}
+	if strings.Contains(view, "\x1b[7m company") || !strings.Contains(view, "\x1b[7m Code Style") {
+		t.Fatalf("Rules focus is not visually distinct:\n%s", view)
+	}
+	model = update(model, key(tea.KeyEscape))
+	updated, command := model.Update(key(tea.KeyEnter))
+	if command != nil {
+		t.Fatal("Enter from Rule Sets launched an action instead of focusing Rules")
+	}
+	_ = updated
 }
 
 func TestModelNavigatesRuleSourceCatalog(t *testing.T) {
@@ -153,33 +197,15 @@ func TestModelNavigatesRuleSourceCatalog(t *testing.T) {
 	}
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyTab))
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyDown))
-	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyRight))
-	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('d'))
 	model = update(model, key('y'))
 	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "testing.md")); !os.IsNotExist(err) {
 		t.Fatalf("selected Rule source was not deleted: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "language.md")); err != nil {
 		t.Fatalf("unselected Rule source was deleted: %v", err)
-	}
-}
-
-func TestModelOpensRuleSourceManagementActions(t *testing.T) {
-	model := sizedModel(t, testAgency(t))
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyEnter))
-	view := model.View().Content
-	for _, value := range []string{"edit", "delete", "cancel"} {
-		if !strings.Contains(view, value) {
-			t.Fatalf("Rule source action missing %q:\n%s", value, view)
-		}
-	}
-	for _, value := range []string{"edit source", "view source", "rename", "delete source"} {
-		if strings.Contains(view, value) {
-			t.Fatalf("Rule source action contains %q:\n%s", value, view)
-		}
 	}
 }
 
@@ -205,53 +231,16 @@ func TestModelLaunchesHelixEditorForRuleSource(t *testing.T) {
 	_ = updated
 }
 
-func TestModelCreatesRuleSourceInConfiguredDirectory(t *testing.T) {
+func TestModelDoesNotAllowCreatingRuleSources(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyTab))
 	model = update(model, key('n'))
-	for _, character := range "new-rule.md" {
-		model = update(model, key(character))
+	if strings.Contains(model.View().Content, "Create Rule") {
+		t.Fatalf("Rules view opened create input:\n%s", model.View().Content)
 	}
-	model = update(model, key(tea.KeyEnter))
-	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "new-rule.md")); err != nil {
-		t.Fatalf("created Rule missing: %v", err)
-	}
-	if len(agency.Rules) != 2 || agency.Rules[1].Status != agent.Invalid {
-		t.Fatalf("created Rule was not reloaded as invalid template: %#v", agency.Rules)
-	}
-	if !strings.Contains(model.View().Content, "workspace::new-rule.md") {
-		t.Fatalf("created Rule is not identifiable before title is added:\n%s", model.View().Content)
-	}
-}
-
-func TestModelChoosesConfiguredSourceWhenCreatingRule(t *testing.T) {
-	agency := testAgency(t)
-	secondSource := filepath.Join(t.TempDir(), "Rules")
-	if err := os.MkdirAll(secondSource, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	agency.Config.RuleSources = append(agency.Config.RuleSources, config.NamedPath{Name: "company", Path: secondSource})
-	loaded, err := app.Load(agency.Config)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	model := sizedModel(t, loaded)
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key('n'))
-	model = update(model, key(tea.KeyRight))
-	model = update(model, key(tea.KeyEnter))
-	for _, character := range "company-rule.md" {
-		model = update(model, key(character))
-	}
-	model = update(model, key(tea.KeyEnter))
-
-	if _, err := os.Stat(filepath.Join(secondSource, "company-rule.md")); err != nil {
-		t.Fatalf("Rule was not created in selected source: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "company-rule.md")); !os.IsNotExist(err) {
-		t.Fatalf("Rule was created in the wrong source: %v", err)
+	if len(agency.Rules) != 1 {
+		t.Fatalf("Rule catalog changed: %#v", agency.Rules)
 	}
 }
 
@@ -261,8 +250,7 @@ func TestModelConfirmsAndDeletesRuleSource(t *testing.T) {
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyRight))
-	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('d'))
 	if !strings.Contains(model.View().Content, "Delete Rule source") {
 		t.Fatalf("Rule source delete confirmation missing:\n%s", model.View().Content)
 	}
@@ -520,7 +508,7 @@ func TestModelRefreshesEveryPageWithR(t *testing.T) {
 				writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
 			},
 			showData: func(model *tui.Model) *tui.Model { return model },
-			want:     "workspace::Testing",
+			want:     "Testing",
 		},
 		{
 			name: "Usage",
