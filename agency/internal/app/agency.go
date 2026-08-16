@@ -6,6 +6,7 @@ import (
 	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/skills"
+	"gitlab.com/wonjaek36/fireflies/agency/internal/usage"
 )
 
 type Agency struct {
@@ -13,6 +14,7 @@ type Agency struct {
 	Agents agent.Collection
 	Rules  []agent.RuleSummary
 	Skills *skills.Manager
+	Usage  usage.Reader
 }
 
 func Load(configuration config.Config) (*Agency, error) {
@@ -29,7 +31,13 @@ func Load(configuration config.Config) (*Agency, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Agency{Config: configuration, Agents: agents, Rules: rules, Skills: skillManager}, nil
+	return &Agency{
+		Config: configuration,
+		Agents: agents,
+		Rules:  rules,
+		Skills: skillManager,
+		Usage:  usage.NewManager(),
+	}, nil
 }
 
 func (agency *Agency) Reload() error {

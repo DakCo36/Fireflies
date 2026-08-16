@@ -2,11 +2,13 @@ package tui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/table"
 	"charm.land/bubbles/v2/viewport"
@@ -20,6 +22,7 @@ import (
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/editor"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/skills"
+	"gitlab.com/wonjaek36/fireflies/agency/internal/usage"
 )
 
 const (
@@ -49,6 +52,10 @@ const (
 	markdownLexer               = "markdown"
 	syntaxHighlightFormatter    = "terminal256"
 	syntaxHighlightTheme        = "dracula"
+	usageBarWidthPercent        = 30
+	usageBarMinimumWidth        = 10
+	percentageTotal             = 100
+	fractionalBlockParts        = 8
 )
 
 var invalidTextStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f"))
@@ -82,6 +89,12 @@ type uiState struct {
 
 type editorFinishedMsg struct {
 	err error
+}
+
+type usageLoadedMsg struct {
+	agentID  string
+	snapshot usage.Snapshot
+	err      error
 }
 
 type Model struct {
@@ -118,6 +131,10 @@ type Model struct {
 	pagerOpen       bool
 	pagerTitle      string
 	pager           viewport.Model
+	usageSnapshot   usage.Snapshot
+	usageError      error
+	usageAgentID    string
+	usageLoading    bool
 	width           int
 	height          int
 }
@@ -218,6 +235,9 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		case "tab":
 			if model.detailOpen {
 				model.detailTab = (model.detailTab + 1) % 3
+				if model.detailTab == usageTab {
+					return model, model.loadUsage()
+				}
 			} else {
 				model.activeTab = (model.activeTab + 1) % 3
 				model.persistState()
@@ -235,6 +255,8 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				model.openSelectedRule()
 			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == agentSkillsTab {
 				model.openAgentSkillAction()
+			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == usageTab {
+				model.openUsageDetail()
 			} else if model.activeTab == ruleSourcesTab {
 				if model.ruleFocus == ruleSetFocus {
 					if len(model.selectedRuleSetRules()) > 0 {
@@ -261,6 +283,9 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				break
 			}
 			model.clampSelections()
+			if model.activeTab == agentTab && model.detailOpen && model.detailTab == usageTab {
+				return model, model.loadUsage()
+			}
 		case "v":
 			model.openSelectedContent()
 		case "n":
@@ -275,6 +300,15 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
+	case usageLoadedMsg:
+		if message.agentID != model.selectedAgentID() {
+			return model, nil
+		}
+		model.usageLoading = false
+		model.usageSnapshot = message.snapshot
+		model.usageError = message.err
+		model.usageAgentID = message.agentID
+		return model, nil
 	case editorFinishedMsg:
 		if model.pendingRuleEdit != nil {
 			edit := model.pendingRuleEdit
@@ -612,7 +646,7 @@ func (model *Model) renderAgentDetail() string {
 	}
 	switch model.detailTab {
 	case usageTab:
-		return bordered("", "Usage data is not available yet.", model.width)
+		return model.renderUsage(selected.Name)
 	case agentSkillsTab:
 		return model.renderAgentSkills(selected.Name)
 	}
@@ -640,6 +674,174 @@ func (model *Model) renderAgentDetail() string {
 		})
 	}
 	return renderTable("", columns, rows, model.ruleRow, model.width, model.height-2)
+}
+
+func (model *Model) loadUsage() tea.Cmd {
+	agentID := model.selectedAgentID()
+	if agentID == "" || model.agency.Usage == nil {
+		return nil
+	}
+	model.usageLoading = true
+	model.usageError = nil
+	model.usageAgentID = agentID
+	return func() tea.Msg {
+		snapshot, err := model.agency.Usage.Read(context.Background(), agentID)
+		return usageLoadedMsg{agentID: agentID, snapshot: snapshot, err: err}
+	}
+}
+
+func (model *Model) renderUsage(agentName string) string {
+	if model.usageLoading {
+		return bordered("", "Loading Usage…", model.width)
+	}
+	if model.usageError != nil {
+		return bordered("", "Usage unavailable\n"+model.usageError.Error()+"\n\nR Refresh", model.width)
+	}
+	if model.usageAgentID != model.selectedAgentID() || len(model.usageSnapshot.Limits) == 0 {
+		return bordered("", "No quota windows returned.\n\nR Refresh", model.width)
+	}
+	sections := make([]string, 0, len(model.usageSnapshot.Limits))
+	barWidth := max(usageBarMinimumWidth, model.width*usageBarWidthPercent/percentageTotal)
+	for _, limit := range model.usageSnapshot.Limits {
+		name := limit.Name
+		if name == "" {
+			name = limit.ID
+		}
+		lines := []string{agentName + " · " + name}
+		for _, window := range limit.Windows {
+			remaining := clampPercentage(percentageTotal - window.UsedPercent)
+			line := fmt.Sprintf(
+				"%-8s %s  %3d%% left",
+				usageWindowLabel(window),
+				renderUsageBar(remaining, barWidth),
+				remaining,
+			)
+			if reset := relativeReset(window.ResetsAt, time.Now()); reset != "" {
+				line += "   " + reset
+			}
+			lines = append(lines, line)
+		}
+		sections = append(sections, strings.Join(lines, "\n"))
+	}
+	return bordered("", strings.Join(sections, "\n\n")+"\n\nEnter details  R Refresh", model.width)
+}
+
+func renderUsageBar(remaining, width int) string {
+	remaining = clampPercentage(remaining)
+	totalParts := (remaining*width*fractionalBlockParts + percentageTotal/2) / percentageTotal
+	fullBlocks := totalParts / fractionalBlockParts
+	partialParts := totalParts % fractionalBlockParts
+	partialBlocks := []string{"", "▏", "▎", "▍", "▌", "▋", "▊", "▉"}
+	bar := strings.Repeat("█", fullBlocks)
+	if partialParts > 0 {
+		bar += partialBlocks[partialParts]
+	}
+	visibleBlocks := fullBlocks
+	if partialParts > 0 {
+		visibleBlocks++
+	}
+	return bar + strings.Repeat("░", width-visibleBlocks)
+}
+
+func usageWindowLabel(window usage.Window) string {
+	switch window.Duration {
+	case 7 * 24 * time.Hour:
+		return "Weekly"
+	case 30 * 24 * time.Hour:
+		return "Monthly"
+	case 0:
+		return window.Kind
+	}
+	if window.Duration%(24*time.Hour) == 0 {
+		return fmt.Sprintf("%dd", int(window.Duration/(24*time.Hour)))
+	}
+	if window.Duration%time.Hour == 0 {
+		return fmt.Sprintf("%dh", int(window.Duration/time.Hour))
+	}
+	return window.Duration.String()
+}
+
+func relativeReset(reset, now time.Time) string {
+	if reset.IsZero() {
+		return ""
+	}
+	remaining := reset.Sub(now)
+	if remaining <= 0 {
+		return "reset due"
+	}
+	remaining = remaining.Round(time.Minute)
+	days := int(remaining / (24 * time.Hour))
+	remaining -= time.Duration(days) * 24 * time.Hour
+	hours := int(remaining / time.Hour)
+	remaining -= time.Duration(hours) * time.Hour
+	minutes := int(remaining / time.Minute)
+	parts := make([]string, 0, 3)
+	if days > 0 {
+		parts = append(parts, fmt.Sprintf("%dd", days))
+	}
+	if hours > 0 {
+		parts = append(parts, fmt.Sprintf("%dh", hours))
+	}
+	if minutes > 0 && days == 0 {
+		parts = append(parts, fmt.Sprintf("%dm", minutes))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "<1m")
+	}
+	return "resets in " + strings.Join(parts, " ")
+}
+
+func clampPercentage(value int) int {
+	return min(percentageTotal, max(0, value))
+}
+
+func (model *Model) openUsageDetail() {
+	if model.usageLoading || model.usageError != nil || len(model.usageSnapshot.Limits) == 0 {
+		return
+	}
+	lines := make([]string, 0)
+	for _, limit := range model.usageSnapshot.Limits {
+		name := limit.Name
+		if name == "" {
+			name = limit.ID
+		}
+		lines = append(lines, name)
+		if limit.ID != "" {
+			lines = append(lines, "Limit ID    "+limit.ID)
+		}
+		if limit.Plan != "" {
+			lines = append(lines, "Plan        "+limit.Plan)
+		}
+		for _, window := range limit.Windows {
+			remaining := clampPercentage(percentageTotal - window.UsedPercent)
+			lines = append(lines, fmt.Sprintf(
+				"%-11s %d%% used · %d%% left",
+				usageWindowLabel(window),
+				clampPercentage(window.UsedPercent),
+				remaining,
+			))
+			if !window.ResetsAt.IsZero() {
+				lines = append(lines, "Reset       "+window.ResetsAt.Local().Format(time.RFC1123))
+			}
+		}
+		if limit.Credits != nil {
+			credit := limit.Credits.Balance
+			if limit.Credits.Unlimited {
+				credit = "unlimited"
+			} else if !limit.Credits.HasCredit && credit == "" {
+				credit = "none"
+			}
+			lines = append(lines, "Credits     "+credit)
+		}
+		if limit.IndividualLimit != nil {
+			lines = append(lines,
+				"Spend limit "+limit.IndividualLimit.Limit,
+				"Spend used  "+limit.IndividualLimit.Used,
+			)
+		}
+		lines = append(lines, "")
+	}
+	model.openContentPager(strings.TrimSpace(strings.Join(lines, "\n")), "Usage details")
 }
 
 func (model *Model) renderAgentSkills(targetName string) string {
@@ -778,6 +980,13 @@ func (model *Model) selectedAgent() *agent.Agent {
 
 func (model *Model) selectedAgentExists() bool {
 	return model.agentRow >= 0 && model.agentRow < len(model.agency.Agents.Items)
+}
+
+func (model *Model) selectedAgentID() string {
+	if model.agentRow < 0 || model.agentRow >= len(model.agency.Config.Agents) {
+		return ""
+	}
+	return model.agency.Config.Agents[model.agentRow].ID
 }
 
 func (model *Model) selectedSourceRule() *agent.RuleSummary {

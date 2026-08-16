@@ -1,10 +1,14 @@
 package tui_test
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -12,6 +16,7 @@ import (
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/tui"
+	"gitlab.com/wonjaek36/fireflies/agency/internal/usage"
 )
 
 func TestModelShowsConfiguredAgentsWithoutInstallationDetection(t *testing.T) {
@@ -579,13 +584,92 @@ func TestModelShowsRefreshFailure(t *testing.T) {
 	}
 }
 
-func TestModelOpensUsagePlaceholder(t *testing.T) {
-	model := sizedModel(t, testAgency(t))
+func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
+	agency := testAgency(t)
+	reader := &stubUsageReader{snapshot: usage.Snapshot{
+		AgentID: "codex",
+		Limits: []usage.Limit{{
+			ID:   "codex",
+			Name: "General",
+			Plan: "pro",
+			Windows: []usage.Window{
+				{Kind: "Primary", UsedPercent: 27, Duration: 5 * time.Hour, ResetsAt: time.Now().Add(3*time.Hour + 12*time.Minute)},
+				{Kind: "Secondary", UsedPercent: 59, Duration: 7 * 24 * time.Hour, ResetsAt: time.Now().Add(2*24*time.Hour + 8*time.Hour)},
+			},
+		}},
+	}}
+	agency.Usage = reader
+	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyTab))
+	updated, command := model.Update(key(tea.KeyTab))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("entering Usage did not start a read")
+	}
+	model = update(model, command())
+	view := model.View().Content
+	for _, value := range []string{"Codex · General", "5h", "73% left", "Weekly", "41% left", "resets in"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("Usage view missing %q:\n%s", value, view)
+		}
+	}
+	barWidth := 0
+	for _, field := range strings.Fields(ansi.Strip(view)) {
+		if strings.ContainsAny(field, "█▏▎▍▌▋▊▉░") {
+			barWidth = utf8.RuneCountInString(field)
+			break
+		}
+	}
+	if barWidth != 33 {
+		t.Fatalf("Usage bar width = %d, want 33 (30%% of 110 columns):\n%s", barWidth, view)
+	}
+	if reader.calls != 1 {
+		t.Fatalf("Usage reads = %d, want 1", reader.calls)
+	}
+
+	updated, command = model.Update(key('R'))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("R did not refresh Usage")
+	}
+	model = update(model, command())
+	if reader.calls != 2 {
+		t.Fatalf("Usage reads after R = %d, want 2", reader.calls)
+	}
+
+	model = update(model, key(tea.KeyEnter))
+	if view = model.View().Content; !strings.Contains(view, "Limit ID") || !strings.Contains(view, "codex") {
+		t.Fatalf("Usage detail missing:\n%s", view)
+	}
+}
+
+type stubUsageReader struct {
+	snapshot usage.Snapshot
+	err      error
+	calls    int
+}
+
+func (reader *stubUsageReader) Read(_ context.Context, _ string) (usage.Snapshot, error) {
+	reader.calls++
+	return reader.snapshot, reader.err
+}
+
+func TestModelShowsUnsupportedUsageWithoutFailing(t *testing.T) {
+	agency := testAgency(t)
+	agency.Usage = &stubUsageReader{err: fmt.Errorf("%w: no supported quota source", usage.ErrUnavailable)}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyTab))
-	if !strings.Contains(model.View().Content, "Usage data is not available yet") {
-		t.Fatalf("Usage placeholder missing:\n%s", model.View().Content)
+	updated, command := model.Update(key(tea.KeyTab))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("entering Usage did not start a read")
+	}
+	model = update(model, command())
+	view := model.View().Content
+	if !strings.Contains(view, "Usage unavailable") || !strings.Contains(view, "no supported quota source") {
+		t.Fatalf("unavailable Usage missing:\n%s", view)
 	}
 }
 
