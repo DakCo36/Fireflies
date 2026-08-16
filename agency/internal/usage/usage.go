@@ -33,6 +33,7 @@ type Snapshot struct {
 	AgentID      string
 	AccountEmail string
 	AccountPlan  string
+	UpdatedAt    time.Time
 	Limits       []Limit
 }
 
@@ -44,7 +45,7 @@ type Limit struct {
 
 type Window struct {
 	Kind        string
-	UsedPercent int
+	UsedPercent float64
 	Duration    time.Duration
 	ResetsAt    time.Time
 }
@@ -59,7 +60,9 @@ type Manager struct {
 
 func NewManager() *Manager {
 	return &Manager{sources: map[string]source{
-		"codex": NewCodexReader("codex"),
+		"antigravity": NewStatusLineReader("antigravity", ""),
+		"claude":      NewStatusLineReader("claude", ""),
+		"codex":       NewCodexReader("codex"),
 	}}
 }
 
@@ -291,9 +294,9 @@ type rateLimitSnapshot struct {
 }
 
 type rateLimitWindow struct {
-	UsedPercent        int   `json:"usedPercent"`
-	WindowDurationMins int64 `json:"windowDurationMins"`
-	ResetsAt           int64 `json:"resetsAt"`
+	UsedPercent        float64 `json:"usedPercent"`
+	WindowDurationMins int64   `json:"windowDurationMins"`
+	ResetsAt           int64   `json:"resetsAt"`
 }
 
 func mapCodexSnapshot(response rateLimitsResponse) Snapshot {

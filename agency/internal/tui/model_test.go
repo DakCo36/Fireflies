@@ -590,6 +590,7 @@ func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
 		AgentID:      "codex",
 		AccountEmail: "wonjae.kim@bucketplace.net",
 		AccountPlan:  "pro",
+		UpdatedAt:    time.Now().Add(-2 * time.Minute),
 		Limits: []usage.Limit{{
 			ID:   "codex",
 			Name: "General",
@@ -617,7 +618,7 @@ func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
 	if height := len(strings.Split(ansi.Strip(view), "\n")); height != 30 {
 		t.Fatalf("Usage view height = %d, want 30:\n%s", height, view)
 	}
-	for _, value := range []string{"Codex · General", "5h", "73% left", "Weekly", "41% left", "resets in", "Auto refresh 1m"} {
+	for _, value := range []string{"Codex · General", "5h", "73% left", "Weekly", "41% left", "resets in", "Synced 2m ago", "Auto refresh 1m"} {
 		if !strings.Contains(view, value) {
 			t.Fatalf("Usage view missing %q:\n%s", value, view)
 		}
@@ -657,6 +658,83 @@ func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
 	if !strings.Contains(view, "Codex · General") {
 		t.Fatalf("Enter left Usage view:\n%s", view)
 	}
+}
+
+func TestModelKeepsUsageHeaderAndFooterSpacingWithoutAccount(t *testing.T) {
+	agency := testAgency(t)
+	agency.Config.Agents[0].ID = "claude"
+	agency.Config.Agents[0].Name = "Claude"
+	agency.Agents.Items[0].Name = "Claude"
+	agency.Usage = &stubUsageReader{snapshot: usage.Snapshot{
+		AgentID:   "claude",
+		UpdatedAt: time.Now(),
+		Limits: []usage.Limit{{
+			ID:   "claude",
+			Name: "All Models",
+			Windows: []usage.Window{
+				{Kind: "Primary", UsedPercent: 25, Duration: 5 * time.Hour},
+				{Kind: "Secondary", UsedPercent: 50, Duration: 7 * 24 * time.Hour},
+			},
+		}},
+	}}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyTab))
+	updated, command := model.Update(key(tea.KeyTab))
+	model = updated.(*tui.Model)
+	model = update(model, command())
+
+	lines := strings.Split(ansi.Strip(model.View().Content), "\n")
+	titleLine := lineContaining(lines, "Claude · All Models")
+	footerLine := lineContaining(lines, "R Refresh · Auto refresh 1m")
+	if titleLine < 2 {
+		t.Fatalf("Usage title line = %d, want account row reserved:\n%s", titleLine, model.View().Content)
+	}
+	if footerLine != len(lines)-2 {
+		t.Fatalf("Usage footer line = %d, want %d:\n%s", footerLine, len(lines)-2, model.View().Content)
+	}
+}
+
+func TestModelRendersFractionalRemainingPercentage(t *testing.T) {
+	agency := testAgency(t)
+	agency.Config.Agents[0].ID = "antigravity"
+	agency.Config.Agents[0].Name = "Antigravity"
+	agency.Agents.Items[0].Name = "Antigravity"
+	agency.Usage = &stubUsageReader{snapshot: usage.Snapshot{
+		AgentID: "antigravity",
+		Limits: []usage.Limit{{
+			ID:      "gemini",
+			Name:    "Gemini Models",
+			Windows: []usage.Window{{UsedPercent: 0.11, Duration: 5 * time.Hour}},
+		}},
+	}}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyTab))
+	updated, command := model.Update(key(tea.KeyTab))
+	model = updated.(*tui.Model)
+	model = update(model, command())
+
+	view := ansi.Strip(model.View().Content)
+	if !strings.Contains(view, "99.89% left") {
+		t.Fatalf("fractional remaining percentage missing:\n%s", view)
+	}
+	if strings.Contains(view, "Models & Quota") || strings.Contains(view, "Models within this group") {
+		t.Fatalf("Usage contains unintended detailed layout:\n%s", view)
+	}
+	lines := strings.Split(view, "\n")
+	if footerLine := lineContaining(lines, "R Refresh · Auto refresh 1m"); footerLine != len(lines)-2 {
+		t.Fatalf("Usage footer line = %d, want %d:\n%s", footerLine, len(lines)-2, view)
+	}
+}
+
+func lineContaining(lines []string, value string) int {
+	for index, line := range lines {
+		if strings.Contains(line, value) {
+			return index
+		}
+	}
+	return -1
 }
 
 type stubUsageReader struct {

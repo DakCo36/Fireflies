@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/spf13/cobra"
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/editor"
+	"gitlab.com/wonjaek36/fireflies/agency/internal/usage"
 )
 
 const version = "0.0.1"
@@ -22,7 +24,11 @@ type options struct {
 }
 
 func Execute(args []string, stdout, stderr io.Writer, startTUI StartTUI) int {
-	command := newRootCommand(stdout, startTUI)
+	return ExecuteWithInput(args, os.Stdin, stdout, stderr, startTUI)
+}
+
+func ExecuteWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer, startTUI StartTUI) int {
+	command := newRootCommand(stdin, stdout, startTUI)
 	command.SetArgs(args)
 	command.SetOut(stdout)
 	command.SetErr(stderr)
@@ -33,7 +39,7 @@ func Execute(args []string, stdout, stderr io.Writer, startTUI StartTUI) int {
 	return 0
 }
 
-func newRootCommand(stdout io.Writer, startTUI StartTUI) *cobra.Command {
+func newRootCommand(stdin io.Reader, stdout io.Writer, startTUI StartTUI) *cobra.Command {
 	var values options
 	command := &cobra.Command{
 		Use:           "agency",
@@ -55,6 +61,31 @@ func newRootCommand(stdout io.Writer, startTUI StartTUI) *cobra.Command {
 	flags := command.Flags()
 	flags.StringVar(&values.configPath, "config", "", "Configuration file. Defaults to $HOME/.agency.yaml.")
 	flags.BoolVarP(&values.version, "version", "V", false, "Print version")
+	command.AddCommand(newUsageCommand(stdin))
+	return command
+}
+
+func newUsageCommand(stdin io.Reader) *cobra.Command {
+	command := &cobra.Command{
+		Use:    "usage",
+		Hidden: true,
+	}
+	command.AddCommand(&cobra.Command{
+		Use:       "collect <agent>",
+		Args:      cobra.ExactArgs(1),
+		ValidArgs: []string{"claude", "antigravity"},
+		RunE: func(_ *cobra.Command, args []string) error {
+			agentID := args[0]
+			if agentID != "claude" && agentID != "antigravity" {
+				return fmt.Errorf("unsupported statusline source %q", agentID)
+			}
+			path, err := usage.DefaultStatusLineCachePath(agentID)
+			if err != nil {
+				return err
+			}
+			return usage.CollectStatusLine(agentID, path, stdin)
+		},
+	})
 	return command
 }
 

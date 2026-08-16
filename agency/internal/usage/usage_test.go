@@ -64,7 +64,7 @@ func fakeAppServerWithAccount(t *testing.T, email, response string) string {
 }
 
 func TestManagerReportsUnsupportedAgentAsUnavailable(t *testing.T) {
-	_, err := usage.NewManager().Read(context.Background(), "claude")
+	_, err := usage.NewManager().Read(context.Background(), "opencode")
 	if !errors.Is(err, usage.ErrUnavailable) {
 		t.Fatalf("Read() error = %v, want ErrUnavailable", err)
 	}

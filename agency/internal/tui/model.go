@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,6 +56,7 @@ const (
 	usageBarWidthPercent        = 30
 	usageBarMinimumWidth        = 10
 	usageRefreshInterval        = time.Minute
+	usageFrameChromeHeight      = 3
 	percentageTotal             = 100
 	fractionalBlockParts        = 8
 )
@@ -727,10 +729,10 @@ func (model *Model) renderUsage(agentName string) string {
 		return model.renderUsageFrame("Loading Usage…")
 	}
 	if model.usageError != nil {
-		return model.renderUsageFrame("Usage unavailable\n" + model.usageError.Error() + "\n\nR Refresh")
+		return model.renderUsageFrameWithFooter("Usage unavailable\n"+model.usageError.Error(), "R Refresh · Auto refresh 1m")
 	}
 	if model.usageAgentID != model.selectedAgentID() || len(model.usageSnapshot.Limits) == 0 {
-		return model.renderUsageFrame("No quota windows returned.\n\nR Refresh")
+		return model.renderUsageFrameWithFooter("No quota windows returned.", "R Refresh · Auto refresh 1m")
 	}
 	sections := make([]string, 0, len(model.usageSnapshot.Limits))
 	barWidth := max(usageBarMinimumWidth, model.width*usageBarWidthPercent/percentageTotal)
@@ -745,10 +747,10 @@ func (model *Model) renderUsage(agentName string) string {
 		for _, window := range limit.Windows {
 			remaining := clampPercentage(percentageTotal - window.UsedPercent)
 			line := fmt.Sprintf(
-				"%-8s %s  %3d%% left",
+				"%-8s %s  %6s left",
 				usageWindowLabel(window),
 				renderUsageBar(remaining, barWidth),
-				remaining,
+				formatPercentage(remaining)+"%",
 			)
 			if reset := relativeReset(window.ResetsAt, time.Now()); reset != "" {
 				line += "   " + reset
@@ -760,8 +762,14 @@ func (model *Model) renderUsage(agentName string) string {
 	content := strings.Join(sections, "\n\n")
 	if account != "" {
 		content = alignUsageHeader("", account, model.width-4) + "\n" + content
+	} else {
+		content = "\n" + content
 	}
-	return model.renderUsageFrame(content + "\n\nR Refresh · Auto refresh 1m")
+	footer := "R Refresh · Auto refresh 1m"
+	if synced := usageSyncLabel(model.usageSnapshot.UpdatedAt, time.Now()); synced != "" {
+		footer = synced + " · " + footer
+	}
+	return model.renderUsageFrameWithFooter(content, footer)
 }
 
 func usageAccountLabel(email, plan string) string {
@@ -775,12 +783,36 @@ func usageAccountLabel(email, plan string) string {
 	return email + " · " + plan
 }
 
+func usageSyncLabel(updatedAt, now time.Time) string {
+	if updatedAt.IsZero() {
+		return ""
+	}
+	age := max(time.Duration(0), now.Sub(updatedAt))
+	switch {
+	case age < time.Minute:
+		return "Synced just now"
+	case age < time.Hour:
+		return fmt.Sprintf("Synced %dm ago", int(age/time.Minute))
+	case age < 24*time.Hour:
+		return fmt.Sprintf("Synced %dh ago", int(age/time.Hour))
+	default:
+		return fmt.Sprintf("Synced %dd ago", int(age/(24*time.Hour)))
+	}
+}
+
 func (model *Model) renderUsageFrame(content string) string {
 	return lipgloss.NewStyle().
 		Border(lipgloss.NormalBorder()).
 		Width(max(1, model.width-2)).
 		Height(max(1, model.height-1)).
 		Render(content)
+}
+
+func (model *Model) renderUsageFrameWithFooter(content, footer string) string {
+	contentHeight := strings.Count(content, "\n") + 1
+	innerHeight := max(1, model.height-usageFrameChromeHeight)
+	footerOffset := max(1, innerHeight-contentHeight)
+	return model.renderUsageFrame(content + strings.Repeat("\n", footerOffset) + footer)
 }
 
 func alignUsageHeader(title, account string, width int) string {
@@ -796,9 +828,9 @@ func alignUsageHeader(title, account string, width int) string {
 	return title + strings.Repeat(" ", gap) + account
 }
 
-func renderUsageBar(remaining, width int) string {
+func renderUsageBar(remaining float64, width int) string {
 	remaining = clampPercentage(remaining)
-	totalParts := (remaining*width*fractionalBlockParts + percentageTotal/2) / percentageTotal
+	totalParts := int(math.Round(remaining * float64(width*fractionalBlockParts) / percentageTotal))
 	fullBlocks := totalParts / fractionalBlockParts
 	partialParts := totalParts % fractionalBlockParts
 	partialBlocks := []string{"", "▏", "▎", "▍", "▌", "▋", "▊", "▉"}
@@ -861,7 +893,12 @@ func relativeReset(reset, now time.Time) string {
 	return "resets in " + strings.Join(parts, " ")
 }
 
-func clampPercentage(value int) int {
+func formatPercentage(value float64) string {
+	formatted := fmt.Sprintf("%.2f", clampPercentage(value))
+	return strings.TrimRight(strings.TrimRight(formatted, "0"), ".")
+}
+
+func clampPercentage(value float64) float64 {
 	return min(percentageTotal, max(0, value))
 }
 

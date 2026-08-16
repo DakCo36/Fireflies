@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
+	"gitlab.com/wonjaek36/fireflies/agency/internal/usage"
 )
 
 func TestExecuteLoadsDefaultConfigurationAndStartsTUI(t *testing.T) {
@@ -67,6 +68,31 @@ func TestExecuteHelpAndVersionDoNotRequireConfiguration(t *testing.T) {
 		if !strings.Contains(stdout.String(), test.want) {
 			t.Fatalf("stdout = %q, want %q", stdout.String(), test.want)
 		}
+	}
+}
+
+func TestExecuteCollectsClaudeStatusLineWithoutConfigurationOrHelix(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	input := strings.NewReader(`{"rate_limits":{"five_hour":{"used_percentage":25,"resets_at":1786903200}}}`)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := ExecuteWithInput([]string{"usage", "collect", "claude"}, input, &stdout, &stderr, nil)
+
+	if code != 0 {
+		t.Fatalf("ExecuteWithInput() code = %d, stderr = %q", code, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout = %q", stdout.String())
+	}
+	path, err := usage.DefaultStatusLineCachePath("claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("statusline cache: %v", err)
 	}
 }
 
