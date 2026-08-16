@@ -11,6 +11,7 @@ import (
 )
 
 func TestExecuteLoadsDefaultConfigurationAndStartsTUI(t *testing.T) {
+	installTestHelix(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	writeCLIConfig(t, filepath.Join(home, ".agency.yaml"))
@@ -30,6 +31,7 @@ func TestExecuteLoadsDefaultConfigurationAndStartsTUI(t *testing.T) {
 }
 
 func TestExecuteUsesExplicitConfiguration(t *testing.T) {
+	installTestHelix(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	path := filepath.Join(t.TempDir(), "work.yaml")
@@ -49,6 +51,7 @@ func TestExecuteUsesExplicitConfiguration(t *testing.T) {
 func TestExecuteHelpAndVersionDoNotRequireConfiguration(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("PATH", t.TempDir())
 	tests := []struct {
 		args []string
 		want string
@@ -67,7 +70,26 @@ func TestExecuteHelpAndVersionDoNotRequireConfiguration(t *testing.T) {
 	}
 }
 
+func TestExecuteRejectsMissingHelixBeforeConfiguration(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	var stderr bytes.Buffer
+
+	code := Execute(nil, &bytes.Buffer{}, &stderr, func(*app.Agency) error { return nil })
+
+	if code == 0 {
+		t.Fatal("Execute() succeeded without hx")
+	}
+	if !strings.Contains(stderr.String(), `required editor "hx" is not available in PATH`) {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "load configuration") {
+		t.Fatalf("configuration was checked before hx: %q", stderr.String())
+	}
+}
+
 func TestExecuteRejectsMissingConfiguration(t *testing.T) {
+	installTestHelix(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	tests := []struct {
@@ -92,6 +114,7 @@ func TestExecuteRejectsMissingConfiguration(t *testing.T) {
 }
 
 func TestExecuteRequiresTUIRunner(t *testing.T) {
+	installTestHelix(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	writeCLIConfig(t, filepath.Join(home, ".agency.yaml"))
@@ -102,6 +125,15 @@ func TestExecuteRequiresTUIRunner(t *testing.T) {
 	if !strings.Contains(stderr.String(), "TUI is not configured") {
 		t.Fatalf("stderr = %q", stderr.String())
 	}
+}
+
+func installTestHelix(t *testing.T) {
+	t.Helper()
+	directory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(directory, "hx"), nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", directory)
 }
 
 func writeCLIConfig(t *testing.T, path string) {

@@ -155,9 +155,7 @@ func TestModelNavigatesRuleSourceCatalog(t *testing.T) {
 	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyDown))
 	model = update(model, key(tea.KeyEnter))
-	for range 3 {
-		model = update(model, key(tea.KeyRight))
-	}
+	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key('y'))
 	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "testing.md")); !os.IsNotExist(err) {
@@ -173,9 +171,14 @@ func TestModelOpensRuleSourceManagementActions(t *testing.T) {
 	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyEnter))
 	view := model.View().Content
-	for _, value := range []string{"edit source", "view source", "rename", "delete source"} {
+	for _, value := range []string{"edit", "delete", "cancel"} {
 		if !strings.Contains(view, value) {
 			t.Fatalf("Rule source action missing %q:\n%s", value, view)
+		}
+	}
+	for _, value := range []string{"edit source", "view source", "rename", "delete source"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("Rule source action contains %q:\n%s", value, view)
 		}
 	}
 }
@@ -189,37 +192,17 @@ func TestModelViewsSelectedRuleSourceWithV(t *testing.T) {
 	}
 }
 
-func TestModelLaunchesConfiguredEditorForRuleSource(t *testing.T) {
+func TestModelLaunchesHelixEditorForRuleSource(t *testing.T) {
 	t.Setenv("VISUAL", "")
-	t.Setenv("EDITOR", "true")
+	t.Setenv("EDITOR", "")
 	model := sizedModel(t, testAgency(t))
 	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyEnter))
 	updated, command := model.Update(key(tea.KeyEnter))
 	if command == nil {
-		t.Fatal("edit source returned no command")
+		t.Fatal("edit returned no command")
 	}
 	_ = updated
-}
-
-func TestModelRenamesRuleSourceAndReloadsCatalog(t *testing.T) {
-	agency := testAgency(t)
-	model := sizedModel(t, agency)
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyRight))
-	model = update(model, key(tea.KeyRight))
-	model = update(model, key(tea.KeyEnter))
-	for _, character := range "renamed.md" {
-		model = update(model, key(character))
-	}
-	model = update(model, key(tea.KeyEnter))
-	if _, err := os.Stat(filepath.Join(agency.Config.RuleSources[0].Path, "renamed.md")); err != nil {
-		t.Fatalf("renamed Rule missing: %v", err)
-	}
-	if agency.Rules[0].Filename != "renamed.md" {
-		t.Fatalf("Rule catalog did not reload: %#v", agency.Rules[0])
-	}
 }
 
 func TestModelCreatesRuleSourceInConfiguredDirectory(t *testing.T) {
@@ -278,9 +261,7 @@ func TestModelConfirmsAndDeletesRuleSource(t *testing.T) {
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyTab))
 	model = update(model, key(tea.KeyEnter))
-	for range 3 {
-		model = update(model, key(tea.KeyRight))
-	}
+	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "Delete Rule source") {
 		t.Fatalf("Rule source delete confirmation missing:\n%s", model.View().Content)

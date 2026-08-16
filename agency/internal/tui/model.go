@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -19,6 +18,7 @@ import (
 	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
+	"gitlab.com/wonjaek36/fireflies/agency/internal/editor"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/skills"
 )
 
@@ -612,7 +612,7 @@ func (model *Model) openRuleSourceAction() {
 	rule := model.agency.Rules[model.sourceRuleRow]
 	model.actionOpen = true
 	model.actionTitle = ruleDisplayName(rule)
-	model.actionChoices = []string{"edit source", "view source", "rename", "delete source", "cancel"}
+	model.actionChoices = []string{"edit", "delete", "cancel"}
 	model.actionIndex = 0
 }
 
@@ -806,13 +806,9 @@ func (model *Model) executeRuleSourceAction(choice string) tea.Cmd {
 		return nil
 	}
 	switch choice {
-	case "edit source":
+	case "edit":
 		return model.openEditor(rule.SourcePath)
-	case "view source":
-		model.openSyntaxHighlightedPager(rule.SourceContent, ruleDisplayName(*rule))
-	case "rename":
-		model.openInput("Rename Rule source (current: "+rule.Filename+")", "rename rule", "")
-	case "delete source":
+	case "delete":
 		model.confirmAction = "delete rule source"
 		model.confirmMessage = "Delete Rule source " + rule.SourcePath + "?"
 	}
@@ -839,17 +835,8 @@ func (model *Model) executeSkillSourceAction(choice string) tea.Cmd {
 }
 
 func (model *Model) openEditor(path string) tea.Cmd {
-	editor := os.Getenv("VISUAL")
-	if editor == "" {
-		editor = os.Getenv("EDITOR")
-	}
-	arguments := strings.Fields(editor)
-	if len(arguments) == 0 {
-		model.errorMessage = "$VISUAL or $EDITOR is required"
-		return nil
-	}
-	command := exec.Command(arguments[0], append(arguments[1:], path)...)
-	return tea.ExecProcess(command, func(err error) tea.Msg {
+	command := editor.Open(path)
+	return tea.Exec(command, func(err error) tea.Msg {
 		return editorFinishedMsg{err: err}
 	})
 }
@@ -868,10 +855,6 @@ func (model *Model) submitInput() tea.Cmd {
 	switch model.inputAction {
 	case "create rule":
 		_, err = agent.CreateSourceRule(model.inputSource, value)
-	case "rename rule":
-		if rule := model.selectedSourceRule(); rule != nil {
-			_, err = agent.RenameSourceRule(*rule, value)
-		}
 	case "rename skill":
 		if row := model.selectedSourceSkill(); row != nil {
 			_, err = model.agency.Skills.RenameSourceSkill(*row, value)
