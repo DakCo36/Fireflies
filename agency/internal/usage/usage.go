@@ -19,7 +19,8 @@ const (
 	defaultReadTimeout  = 5 * time.Second
 	commandCleanupDelay = 500 * time.Millisecond
 	initializeRequestID = 0
-	rateLimitsRequestID = 1
+	accountRequestID    = 1
+	rateLimitsRequestID = 2
 )
 
 var ErrUnavailable = errors.New("usage unavailable")
@@ -29,17 +30,16 @@ type Reader interface {
 }
 
 type Snapshot struct {
-	AgentID string
-	Limits  []Limit
+	AgentID      string
+	AccountEmail string
+	AccountPlan  string
+	Limits       []Limit
 }
 
 type Limit struct {
-	ID              string
-	Name            string
-	Plan            string
-	Windows         []Window
-	Credits         *Credits
-	IndividualLimit *IndividualLimit
+	ID      string
+	Name    string
+	Windows []Window
 }
 
 type Window struct {
@@ -47,19 +47,6 @@ type Window struct {
 	UsedPercent int
 	Duration    time.Duration
 	ResetsAt    time.Time
-}
-
-type Credits struct {
-	Balance   string
-	HasCredit bool
-	Unlimited bool
-}
-
-type IndividualLimit struct {
-	Limit            string
-	Used             string
-	RemainingPercent int
-	ResetsAt         time.Time
 }
 
 type source interface {
@@ -133,6 +120,21 @@ func (reader *CodexReader) Read(ctx context.Context) (Snapshot, error) {
 	if err := encoder.Encode(rpcNotification{Method: "initialized"}); err != nil {
 		return Snapshot{}, fmt.Errorf("confirm Codex initialization: %w", err)
 	}
+	if err := encoder.Encode(rpcRequest{
+		Method: "account/read",
+		ID:     accountRequestID,
+		Params: accountReadParams{RefreshToken: false},
+	}); err != nil {
+		return Snapshot{}, fmt.Errorf("request Codex account: %w", err)
+	}
+	accountResult, err := readResponse(ctx, decoder, stdout, accountRequestID)
+	if err != nil {
+		return Snapshot{}, commandError("read Codex account", err, stderr.String())
+	}
+	var account accountResponse
+	if err := json.Unmarshal(accountResult, &account); err != nil {
+		return Snapshot{}, fmt.Errorf("decode Codex account: %w", err)
+	}
 	if err := encoder.Encode(rpcRequest{Method: "account/rateLimits/read", ID: rateLimitsRequestID, Params: struct{}{}}); err != nil {
 		return Snapshot{}, fmt.Errorf("request Codex rate limits: %w", err)
 	}
@@ -144,7 +146,12 @@ func (reader *CodexReader) Read(ctx context.Context) (Snapshot, error) {
 	if err := json.Unmarshal(result, &response); err != nil {
 		return Snapshot{}, fmt.Errorf("decode Codex rate limits: %w", err)
 	}
-	return mapCodexSnapshot(response), nil
+	snapshot := mapCodexSnapshot(response)
+	if account.Account != nil {
+		snapshot.AccountEmail = account.Account.Email
+		snapshot.AccountPlan = account.Account.PlanType
+	}
+	return snapshot, nil
 }
 
 type synchronizedBuffer struct {
@@ -192,6 +199,19 @@ type rpcNotification struct {
 
 type initializeParams struct {
 	ClientInfo clientInfo `json:"clientInfo"`
+}
+
+type accountReadParams struct {
+	RefreshToken bool `json:"refreshToken"`
+}
+
+type accountResponse struct {
+	Account *account `json:"account"`
+}
+
+type account struct {
+	Email    string `json:"email"`
+	PlanType string `json:"planType"`
 }
 
 type clientInfo struct {
@@ -264,32 +284,16 @@ type rateLimitsResponse struct {
 }
 
 type rateLimitSnapshot struct {
-	LimitID         string               `json:"limitId"`
-	LimitName       string               `json:"limitName"`
-	PlanType        string               `json:"planType"`
-	Primary         *rateLimitWindow     `json:"primary"`
-	Secondary       *rateLimitWindow     `json:"secondary"`
-	Credits         *rateLimitCredits    `json:"credits"`
-	IndividualLimit *rateIndividualLimit `json:"individualLimit"`
+	LimitID   string           `json:"limitId"`
+	LimitName string           `json:"limitName"`
+	Primary   *rateLimitWindow `json:"primary"`
+	Secondary *rateLimitWindow `json:"secondary"`
 }
 
 type rateLimitWindow struct {
 	UsedPercent        int   `json:"usedPercent"`
 	WindowDurationMins int64 `json:"windowDurationMins"`
 	ResetsAt           int64 `json:"resetsAt"`
-}
-
-type rateLimitCredits struct {
-	Balance    *string `json:"balance"`
-	HasCredits bool    `json:"hasCredits"`
-	Unlimited  bool    `json:"unlimited"`
-}
-
-type rateIndividualLimit struct {
-	Limit            string `json:"limit"`
-	Used             string `json:"used"`
-	RemainingPercent int    `json:"remainingPercent"`
-	ResetsAt         int64  `json:"resetsAt"`
 }
 
 func mapCodexSnapshot(response rateLimitsResponse) Snapshot {
@@ -313,31 +317,12 @@ func mapCodexSnapshot(response rateLimitsResponse) Snapshot {
 }
 
 func mapCodexLimit(snapshot rateLimitSnapshot) Limit {
-	limit := Limit{ID: snapshot.LimitID, Name: snapshot.LimitName, Plan: snapshot.PlanType}
+	limit := Limit{ID: snapshot.LimitID, Name: snapshot.LimitName}
 	if snapshot.Primary != nil {
 		limit.Windows = append(limit.Windows, mapCodexWindow("Primary", *snapshot.Primary))
 	}
 	if snapshot.Secondary != nil {
 		limit.Windows = append(limit.Windows, mapCodexWindow("Secondary", *snapshot.Secondary))
-	}
-	if snapshot.Credits != nil {
-		balance := ""
-		if snapshot.Credits.Balance != nil {
-			balance = *snapshot.Credits.Balance
-		}
-		limit.Credits = &Credits{
-			Balance:   balance,
-			HasCredit: snapshot.Credits.HasCredits,
-			Unlimited: snapshot.Credits.Unlimited,
-		}
-	}
-	if snapshot.IndividualLimit != nil {
-		limit.IndividualLimit = &IndividualLimit{
-			Limit:            snapshot.IndividualLimit.Limit,
-			Used:             snapshot.IndividualLimit.Used,
-			RemainingPercent: snapshot.IndividualLimit.RemainingPercent,
-			ResetsAt:         unixTime(snapshot.IndividualLimit.ResetsAt),
-		}
 	}
 	return limit
 }

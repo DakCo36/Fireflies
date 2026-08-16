@@ -13,7 +13,7 @@ import (
 )
 
 func TestCodexReaderReadsRateLimitBucketsFromAppServer(t *testing.T) {
-	command := fakeAppServer(t, `{"id":1,"result":{"rateLimits":{"limitId":"legacy"},"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":"General","planType":"pro","primary":{"usedPercent":27,"windowDurationMins":300,"resetsAt":1786903200},"secondary":{"usedPercent":59,"windowDurationMins":10080,"resetsAt":1787508000}},"spark":{"limitId":"spark","limitName":"Spark","primary":{"usedPercent":8,"windowDurationMins":300,"resetsAt":1786903200}}}}}`)
+	command := fakeAppServerWithAccount(t, "wonjae.kim@bucketplace.net", `{"id":2,"result":{"rateLimits":{"limitId":"legacy"},"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":"General","planType":"pro","primary":{"usedPercent":27,"windowDurationMins":300,"resetsAt":1786903200},"secondary":{"usedPercent":59,"windowDurationMins":10080,"resetsAt":1787508000}},"spark":{"limitId":"spark","limitName":"Spark","primary":{"usedPercent":8,"windowDurationMins":300,"resetsAt":1786903200}}}}}`)
 
 	snapshot, err := usage.NewCodexReader(command).Read(context.Background())
 	if err != nil {
@@ -22,8 +22,14 @@ func TestCodexReaderReadsRateLimitBucketsFromAppServer(t *testing.T) {
 	if len(snapshot.Limits) != 2 {
 		t.Fatalf("limits = %#v", snapshot.Limits)
 	}
+	if snapshot.AccountEmail != "wonjae.kim@bucketplace.net" {
+		t.Fatalf("account email = %q", snapshot.AccountEmail)
+	}
+	if snapshot.AccountPlan != "pro" {
+		t.Fatalf("account plan = %q", snapshot.AccountPlan)
+	}
 	general := snapshot.Limits[0]
-	if general.ID != "codex" || general.Name != "General" || general.Plan != "pro" {
+	if general.ID != "codex" || general.Name != "General" {
 		t.Fatalf("general limit = %#v", general)
 	}
 	if len(general.Windows) != 2 {
@@ -40,6 +46,23 @@ func TestCodexReaderReadsRateLimitBucketsFromAppServer(t *testing.T) {
 	}
 }
 
+func fakeAppServerWithAccount(t *testing.T, email, response string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "codex")
+	script := "#!/bin/sh\n" +
+		"IFS= read -r initialize\n" +
+		"printf '%s\\n' '{\"id\":0,\"result\":{}}'\n" +
+		"IFS= read -r initialized\n" +
+		"IFS= read -r account_request\n" +
+		"printf '%s\\n' '{\"id\":1,\"result\":{\"account\":{\"type\":\"chatgpt\",\"email\":\"" + email + "\",\"planType\":\"pro\"}}}'\n" +
+		"IFS= read -r rate_limits_request\n" +
+		"printf '%s\\n' '" + response + "'\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestManagerReportsUnsupportedAgentAsUnavailable(t *testing.T) {
 	_, err := usage.NewManager().Read(context.Background(), "claude")
 	if !errors.Is(err, usage.ErrUnavailable) {
@@ -48,7 +71,7 @@ func TestManagerReportsUnsupportedAgentAsUnavailable(t *testing.T) {
 }
 
 func TestCodexReaderFallsBackToLegacyRateLimitsSnapshot(t *testing.T) {
-	command := fakeAppServer(t, `{"id":1,"result":{"rateLimits":{"limitId":"codex","limitName":"General","primary":{"usedPercent":12,"windowDurationMins":300}}}}`)
+	command := fakeAppServer(t, `{"id":2,"result":{"rateLimits":{"limitId":"codex","limitName":"General","primary":{"usedPercent":12,"windowDurationMins":300}}}}`)
 
 	snapshot, err := usage.NewCodexReader(command).Read(context.Background())
 	if err != nil {
@@ -60,7 +83,7 @@ func TestCodexReaderFallsBackToLegacyRateLimitsSnapshot(t *testing.T) {
 }
 
 func TestCodexReaderReturnsRPCError(t *testing.T) {
-	command := fakeAppServer(t, `{"id":1,"error":{"code":-32600,"message":"account login required"}}`)
+	command := fakeAppServer(t, `{"id":2,"error":{"code":-32600,"message":"account login required"}}`)
 
 	_, err := usage.NewCodexReader(command).Read(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "account login required") {
@@ -74,7 +97,9 @@ func TestCodexReaderStopsWaitingWhenContextExpires(t *testing.T) {
 		"IFS= read -r initialize\n" +
 		"printf '%s\\n' '{\"id\":0,\"result\":{}}'\n" +
 		"IFS= read -r initialized\n" +
-		"IFS= read -r request\n" +
+		"IFS= read -r account_request\n" +
+		"printf '%s\\n' '{\"id\":1,\"result\":{\"account\":null}}'\n" +
+		"IFS= read -r rate_limits_request\n" +
 		"(trap '' HUP TERM; sleep 3) &\n" +
 		"wait\n"
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
@@ -100,7 +125,9 @@ func fakeAppServer(t *testing.T, response string) string {
 		"IFS= read -r initialize\n" +
 		"printf '%s\\n' '{\"id\":0,\"result\":{}}'\n" +
 		"IFS= read -r initialized\n" +
-		"IFS= read -r request\n" +
+		"IFS= read -r account_request\n" +
+		"printf '%s\\n' '{\"id\":1,\"result\":{\"account\":null}}'\n" +
+		"IFS= read -r rate_limits_request\n" +
 		"printf '%s\\n' '" + response + "'\n"
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)

@@ -54,6 +54,7 @@ const (
 	syntaxHighlightTheme        = "dracula"
 	usageBarWidthPercent        = 30
 	usageBarMinimumWidth        = 10
+	usageRefreshInterval        = time.Minute
 	percentageTotal             = 100
 	fractionalBlockParts        = 8
 )
@@ -92,9 +93,14 @@ type editorFinishedMsg struct {
 }
 
 type usageLoadedMsg struct {
-	agentID  string
-	snapshot usage.Snapshot
-	err      error
+	agentID    string
+	generation int
+	snapshot   usage.Snapshot
+	err        error
+}
+
+type usageRefreshMsg struct {
+	generation int
 }
 
 type Model struct {
@@ -135,6 +141,7 @@ type Model struct {
 	usageError      error
 	usageAgentID    string
 	usageLoading    bool
+	usageGeneration int
 	width           int
 	height          int
 }
@@ -234,7 +241,11 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			model.confirmQuit = true
 		case "tab":
 			if model.detailOpen {
+				leavingUsage := model.detailTab == usageTab
 				model.detailTab = (model.detailTab + 1) % 3
+				if leavingUsage {
+					model.usageGeneration++
+				}
 				if model.detailTab == usageTab {
 					return model, model.loadUsage()
 				}
@@ -255,8 +266,6 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				model.openSelectedRule()
 			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == agentSkillsTab {
 				model.openAgentSkillAction()
-			} else if model.activeTab == agentTab && model.detailOpen && model.detailTab == usageTab {
-				model.openUsageDetail()
 			} else if model.activeTab == ruleSourcesTab {
 				if model.ruleFocus == ruleSetFocus {
 					if len(model.selectedRuleSetRules()) > 0 {
@@ -273,6 +282,9 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			if model.activeTab == ruleSourcesTab && model.ruleFocus == ruleListFocus {
 				model.ruleFocus = ruleSetFocus
 			} else if model.detailOpen {
+				if model.detailTab == usageTab {
+					model.usageGeneration++
+				}
 				model.detailOpen = false
 			} else {
 				model.confirmQuit = true
@@ -301,14 +313,22 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case usageLoadedMsg:
-		if message.agentID != model.selectedAgentID() {
+		if message.agentID != model.selectedAgentID() || message.generation != model.usageGeneration {
 			return model, nil
 		}
 		model.usageLoading = false
 		model.usageSnapshot = message.snapshot
 		model.usageError = message.err
 		model.usageAgentID = message.agentID
+		if model.usageOpen() {
+			return model, scheduleUsageRefresh(message.generation)
+		}
 		return model, nil
+	case usageRefreshMsg:
+		if message.generation != model.usageGeneration || !model.usageOpen() {
+			return model, nil
+		}
+		return model, model.loadUsage()
 	case editorFinishedMsg:
 		if model.pendingRuleEdit != nil {
 			edit := model.pendingRuleEdit
@@ -684,30 +704,44 @@ func (model *Model) loadUsage() tea.Cmd {
 	model.usageLoading = true
 	model.usageError = nil
 	model.usageAgentID = agentID
+	model.usageGeneration++
+	generation := model.usageGeneration
 	return func() tea.Msg {
 		snapshot, err := model.agency.Usage.Read(context.Background(), agentID)
-		return usageLoadedMsg{agentID: agentID, snapshot: snapshot, err: err}
+		return usageLoadedMsg{agentID: agentID, generation: generation, snapshot: snapshot, err: err}
 	}
+}
+
+func (model *Model) usageOpen() bool {
+	return model.activeTab == agentTab && model.detailOpen && model.detailTab == usageTab
+}
+
+func scheduleUsageRefresh(generation int) tea.Cmd {
+	return tea.Tick(usageRefreshInterval, func(time.Time) tea.Msg {
+		return usageRefreshMsg{generation: generation}
+	})
 }
 
 func (model *Model) renderUsage(agentName string) string {
 	if model.usageLoading {
-		return bordered("", "Loading Usage…", model.width)
+		return model.renderUsageFrame("Loading Usage…")
 	}
 	if model.usageError != nil {
-		return bordered("", "Usage unavailable\n"+model.usageError.Error()+"\n\nR Refresh", model.width)
+		return model.renderUsageFrame("Usage unavailable\n" + model.usageError.Error() + "\n\nR Refresh")
 	}
 	if model.usageAgentID != model.selectedAgentID() || len(model.usageSnapshot.Limits) == 0 {
-		return bordered("", "No quota windows returned.\n\nR Refresh", model.width)
+		return model.renderUsageFrame("No quota windows returned.\n\nR Refresh")
 	}
 	sections := make([]string, 0, len(model.usageSnapshot.Limits))
 	barWidth := max(usageBarMinimumWidth, model.width*usageBarWidthPercent/percentageTotal)
+	account := usageAccountLabel(model.usageSnapshot.AccountEmail, model.usageSnapshot.AccountPlan)
 	for _, limit := range model.usageSnapshot.Limits {
 		name := limit.Name
 		if name == "" {
 			name = limit.ID
 		}
-		lines := []string{agentName + " · " + name}
+		header := agentName + " · " + name
+		lines := []string{header}
 		for _, window := range limit.Windows {
 			remaining := clampPercentage(percentageTotal - window.UsedPercent)
 			line := fmt.Sprintf(
@@ -723,7 +757,43 @@ func (model *Model) renderUsage(agentName string) string {
 		}
 		sections = append(sections, strings.Join(lines, "\n"))
 	}
-	return bordered("", strings.Join(sections, "\n\n")+"\n\nEnter details  R Refresh", model.width)
+	content := strings.Join(sections, "\n\n")
+	if account != "" {
+		content = alignUsageHeader("", account, model.width-4) + "\n" + content
+	}
+	return model.renderUsageFrame(content + "\n\nR Refresh · Auto refresh 1m")
+}
+
+func usageAccountLabel(email, plan string) string {
+	if plan == "" {
+		return email
+	}
+	plan = strings.ToUpper(plan[:1]) + plan[1:]
+	if email == "" {
+		return plan
+	}
+	return email + " · " + plan
+}
+
+func (model *Model) renderUsageFrame(content string) string {
+	return lipgloss.NewStyle().
+		Border(lipgloss.NormalBorder()).
+		Width(max(1, model.width-2)).
+		Height(max(1, model.height-1)).
+		Render(content)
+}
+
+func alignUsageHeader(title, account string, width int) string {
+	if account == "" {
+		return title
+	}
+	availableTitleWidth := width - lipgloss.Width(account) - 1
+	if availableTitleWidth < 1 {
+		return ansi.Truncate(account, width, "")
+	}
+	title = ansi.Truncate(title, availableTitleWidth, ruleTruncationTail)
+	gap := max(1, width-lipgloss.Width(title)-lipgloss.Width(account))
+	return title + strings.Repeat(" ", gap) + account
 }
 
 func renderUsageBar(remaining, width int) string {
@@ -793,55 +863,6 @@ func relativeReset(reset, now time.Time) string {
 
 func clampPercentage(value int) int {
 	return min(percentageTotal, max(0, value))
-}
-
-func (model *Model) openUsageDetail() {
-	if model.usageLoading || model.usageError != nil || len(model.usageSnapshot.Limits) == 0 {
-		return
-	}
-	lines := make([]string, 0)
-	for _, limit := range model.usageSnapshot.Limits {
-		name := limit.Name
-		if name == "" {
-			name = limit.ID
-		}
-		lines = append(lines, name)
-		if limit.ID != "" {
-			lines = append(lines, "Limit ID    "+limit.ID)
-		}
-		if limit.Plan != "" {
-			lines = append(lines, "Plan        "+limit.Plan)
-		}
-		for _, window := range limit.Windows {
-			remaining := clampPercentage(percentageTotal - window.UsedPercent)
-			lines = append(lines, fmt.Sprintf(
-				"%-11s %d%% used · %d%% left",
-				usageWindowLabel(window),
-				clampPercentage(window.UsedPercent),
-				remaining,
-			))
-			if !window.ResetsAt.IsZero() {
-				lines = append(lines, "Reset       "+window.ResetsAt.Local().Format(time.RFC1123))
-			}
-		}
-		if limit.Credits != nil {
-			credit := limit.Credits.Balance
-			if limit.Credits.Unlimited {
-				credit = "unlimited"
-			} else if !limit.Credits.HasCredit && credit == "" {
-				credit = "none"
-			}
-			lines = append(lines, "Credits     "+credit)
-		}
-		if limit.IndividualLimit != nil {
-			lines = append(lines,
-				"Spend limit "+limit.IndividualLimit.Limit,
-				"Spend used  "+limit.IndividualLimit.Used,
-			)
-		}
-		lines = append(lines, "")
-	}
-	model.openContentPager(strings.TrimSpace(strings.Join(lines, "\n")), "Usage details")
 }
 
 func (model *Model) renderAgentSkills(targetName string) string {

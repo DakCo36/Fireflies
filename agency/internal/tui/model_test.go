@@ -587,11 +587,12 @@ func TestModelShowsRefreshFailure(t *testing.T) {
 func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
 	agency := testAgency(t)
 	reader := &stubUsageReader{snapshot: usage.Snapshot{
-		AgentID: "codex",
+		AgentID:      "codex",
+		AccountEmail: "wonjae.kim@bucketplace.net",
+		AccountPlan:  "pro",
 		Limits: []usage.Limit{{
 			ID:   "codex",
 			Name: "General",
-			Plan: "pro",
 			Windows: []usage.Window{
 				{Kind: "Primary", UsedPercent: 27, Duration: 5 * time.Hour, ResetsAt: time.Now().Add(3*time.Hour + 12*time.Minute)},
 				{Kind: "Secondary", UsedPercent: 59, Duration: 7 * 24 * time.Hour, ResetsAt: time.Now().Add(2*24*time.Hour + 8*time.Hour)},
@@ -607,12 +608,22 @@ func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
 	if command == nil {
 		t.Fatal("entering Usage did not start a read")
 	}
-	model = update(model, command())
+	updated, refreshCommand := model.Update(command())
+	model = updated.(*tui.Model)
+	if refreshCommand == nil {
+		t.Fatal("loaded Usage did not schedule automatic refresh")
+	}
 	view := model.View().Content
-	for _, value := range []string{"Codex · General", "5h", "73% left", "Weekly", "41% left", "resets in"} {
+	if height := len(strings.Split(ansi.Strip(view), "\n")); height != 30 {
+		t.Fatalf("Usage view height = %d, want 30:\n%s", height, view)
+	}
+	for _, value := range []string{"Codex · General", "5h", "73% left", "Weekly", "41% left", "resets in", "Auto refresh 1m"} {
 		if !strings.Contains(view, value) {
 			t.Fatalf("Usage view missing %q:\n%s", value, view)
 		}
+	}
+	if !strings.Contains(ansi.Strip(view), "wonjae.kim@bucketplace.net · Pro│\n│Codex · General") {
+		t.Fatalf("Usage account and quota header are not on separate lines:\n%s", view)
 	}
 	barWidth := 0
 	for _, field := range strings.Fields(ansi.Strip(view)) {
@@ -639,8 +650,12 @@ func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
 	}
 
 	model = update(model, key(tea.KeyEnter))
-	if view = model.View().Content; !strings.Contains(view, "Limit ID") || !strings.Contains(view, "codex") {
-		t.Fatalf("Usage detail missing:\n%s", view)
+	view = model.View().Content
+	if strings.Contains(view, "Enter details") || strings.Contains(view, "Usage details") {
+		t.Fatalf("Usage still exposes detail view:\n%s", view)
+	}
+	if !strings.Contains(view, "Codex · General") {
+		t.Fatalf("Enter left Usage view:\n%s", view)
 	}
 }
 
