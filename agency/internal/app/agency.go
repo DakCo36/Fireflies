@@ -1,6 +1,8 @@
 package app
 
 import (
+	"fmt"
+
 	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/skills"
@@ -43,6 +45,33 @@ func (agency *Agency) Reload() error {
 	agency.Rules = rules
 	agency.Agents = agents
 	return agency.Skills.Reload()
+}
+
+func (agency *Agency) BeginRuleEdit(rule agent.RuleSummary) (*agent.RuleEdit, error) {
+	ruleTargets, _ := targets(agency.Config.Agents)
+	return agent.BeginRuleEdit(rule, agency.Config.RuleSources, ruleTargets)
+}
+
+func (agency *Agency) CompleteRuleEdit(edit *agent.RuleEdit) error {
+	if _, err := edit.Commit(); err != nil {
+		return err
+	}
+	if err := agency.Reload(); err != nil {
+		rollbackErr := edit.Rollback()
+		_ = agency.Reload()
+		if rollbackErr != nil {
+			return fmt.Errorf("reload after Rule edit: %w; rollback: %v", err, rollbackErr)
+		}
+		return fmt.Errorf("reload after Rule edit: %w", err)
+	}
+	return nil
+}
+
+func (agency *Agency) CancelRuleEdit(edit *agent.RuleEdit) error {
+	if err := edit.Rollback(); err != nil {
+		return err
+	}
+	return agency.Reload()
 }
 
 func targets(agents []config.Agent) ([]config.NamedPath, []config.NamedPath) {

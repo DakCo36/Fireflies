@@ -54,40 +54,133 @@ func TestLoadValidatesRuleSources(t *testing.T) {
 	}
 }
 
-func TestCreateSourceRuleCreatesEditableTemplate(t *testing.T) {
-	source := config.NamedPath{Name: "workspace", Path: t.TempDir()}
-	path, err := agent.CreateSourceRule(source, "code-style.md")
-	if err != nil {
-		t.Fatalf("CreateSourceRule() error = %v", err)
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
+func TestRuleEditRenamesSourceAndReindexesManagedTargets(t *testing.T) {
+	root := t.TempDir()
+	source := config.NamedPath{Name: "workspace", Path: filepath.Join(root, "Rules")}
+	target := config.NamedPath{Name: "Codex", Path: filepath.Join(root, "AGENTS.md")}
+	oldPath := writeRule(t, source.Path, "code-style.md", "Code Style", "Use before coding", "Body\n")
+	loaded := load(t, source.Path, target.Path)
+	if err := agent.SyncRule(loaded.Items[0], loaded.Items[0].Summaries[0], false); err != nil {
 		t.Fatal(err)
 	}
-	if string(content) != "---\ntitle: \ndescription: \n---\n" {
-		t.Fatalf("template = %q", content)
-	}
-}
-
-func TestRenameSourceRuleMovesOnlyCanonicalFile(t *testing.T) {
-	source := config.NamedPath{Name: "workspace", Path: t.TempDir()}
-	oldPath := writeRule(t, source.Path, "old.md", "Old", "Use old", "Body\n")
 	rules, err := agent.LoadRuleSources([]config.NamedPath{source})
 	if err != nil {
 		t.Fatal(err)
 	}
-	newPath, err := agent.RenameSourceRule(rules[0], "new.md")
+
+	edit, err := agent.BeginRuleEdit(rules[0], []config.NamedPath{source}, []config.NamedPath{target})
 	if err != nil {
-		t.Fatalf("RenameSourceRule() error = %v", err)
+		t.Fatalf("BeginRuleEdit() error = %v", err)
 	}
-	if newPath != filepath.Join(source.Path, "new.md") {
+	writeRuleFile(t, oldPath, "Backend Code Style", "Use before backend coding", "Changed body\n")
+	newPath, err := edit.Commit()
+	if err != nil {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	if newPath != filepath.Join(source.Path, "backend-code-style.md") {
 		t.Fatalf("new path = %q", newPath)
 	}
 	if _, err := os.Stat(oldPath); !os.IsNotExist(err) {
-		t.Fatalf("old path still exists: %v", err)
+		t.Fatalf("old source still exists: %v", err)
 	}
-	if _, err := os.Stat(newPath); err != nil {
-		t.Fatalf("new path missing: %v", err)
+
+	runtime := readFile(t, target.Path)
+	for _, expected := range []string{"# Code Style", "Use before coding", newPath} {
+		if !strings.Contains(runtime, expected) {
+			t.Fatalf("runtime missing %q:\n%s", expected, runtime)
+		}
+	}
+	for _, unexpected := range []string{"# Backend Code Style", "Use before backend coding", oldPath} {
+		if strings.Contains(runtime, unexpected) {
+			t.Fatalf("runtime contains %q:\n%s", unexpected, runtime)
+		}
+	}
+
+	loaded = load(t, source.Path, target.Path)
+	summary := summaryByFilename(t, loaded.Items[0].Summaries, "backend-code-style.md")
+	if summary.Registration != agent.Registered || summary.Status != agent.Stale {
+		t.Fatalf("renamed Rule summary = %#v", summary)
+	}
+}
+
+func TestRuleEditRollsBackWhenTitleCannotBecomeASCIIFilename(t *testing.T) {
+	root := t.TempDir()
+	source := config.NamedPath{Name: "workspace", Path: filepath.Join(root, "Rules")}
+	target := config.NamedPath{Name: "Codex", Path: filepath.Join(root, "AGENTS.md")}
+	path := writeRule(t, source.Path, "code-style.md", "Code Style", "Use before coding", "Body\n")
+	loaded := load(t, source.Path, target.Path)
+	if err := agent.SyncRule(loaded.Items[0], loaded.Items[0].Summaries[0], false); err != nil {
+		t.Fatal(err)
+	}
+	originalSource := readFile(t, path)
+	originalTarget := readFile(t, target.Path)
+	rules, err := agent.LoadRuleSources([]config.NamedPath{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit, err := agent.BeginRuleEdit(rules[0], []config.NamedPath{source}, []config.NamedPath{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeRuleFile(t, path, "코드 스타일", "코드를 작성할 때 사용", "변경된 본문\n")
+	if _, err := edit.Commit(); err == nil || !strings.Contains(err.Error(), "ASCII kebab filename") {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	if got := readFile(t, path); got != originalSource {
+		t.Fatalf("source was not rolled back:\n%s", got)
+	}
+	if got := readFile(t, target.Path); got != originalTarget {
+		t.Fatalf("target changed after rollback:\n%s", got)
+	}
+}
+
+func TestRuleEditRollsBackInvalidFrontmatter(t *testing.T) {
+	source := config.NamedPath{Name: "workspace", Path: t.TempDir()}
+	path := writeRule(t, source.Path, "code-style.md", "Code Style", "Use before coding", "Body\n")
+	original := readFile(t, path)
+	rules, err := agent.LoadRuleSources([]config.NamedPath{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit, err := agent.BeginRuleEdit(rules[0], []config.NamedPath{source}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, "title: Broken\n")
+
+	if _, err := edit.Commit(); err == nil || !strings.Contains(err.Error(), "frontmatter") {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	if got := readFile(t, path); got != original {
+		t.Fatalf("source was not rolled back:\n%s", got)
+	}
+}
+
+func TestRuleEditRollsBackFilenameCollision(t *testing.T) {
+	source := config.NamedPath{Name: "workspace", Path: t.TempDir()}
+	path := writeRule(t, source.Path, "code-style.md", "Code Style", "Use before coding", "Body\n")
+	collisionPath := writeRule(t, source.Path, "backend-code-style.md", "Existing Rule", "Use existing", "Existing\n")
+	original := readFile(t, path)
+	originalCollision := readFile(t, collisionPath)
+	rules, err := agent.LoadRuleSources([]config.NamedPath{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit, err := agent.BeginRuleEdit(summaryByFilename(t, rules, "code-style.md"), []config.NamedPath{source}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRuleFile(t, path, "Backend Code Style", "Use before backend coding", "Changed\n")
+
+	if _, err := edit.Commit(); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("Commit() error = %v", err)
+	}
+	if got := readFile(t, path); got != original {
+		t.Fatalf("source was not rolled back:\n%s", got)
+	}
+	if got := readFile(t, collisionPath); got != originalCollision {
+		t.Fatalf("collision source changed:\n%s", got)
 	}
 }
 

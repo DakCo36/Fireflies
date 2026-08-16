@@ -21,7 +21,6 @@ const (
 	managedBlockStart = "<!-- agency:rules:start -->"
 	managedBlockEnd   = "<!-- agency:rules:end -->"
 	legacyMetadata    = "Metadata: Copied from NightWatch/Settings/AI/AGENTS.md"
-	ruleTemplate      = "---\ntitle: \ndescription: \n---\n"
 )
 
 var ruleFilenamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.md$`)
@@ -95,50 +94,6 @@ func LoadRuleSources(sourceConfigs []config.NamedPath) ([]RuleSummary, error) {
 		summaries = append(summaries, summary)
 	}
 	return summaries, nil
-}
-
-func CreateSourceRule(source config.NamedPath, filename string) (string, error) {
-	if !ruleFilenamePattern.MatchString(filename) || filepath.Base(filename) != filename {
-		return "", fmt.Errorf("invalid Rule filename %q", filename)
-	}
-	path := filepath.Join(source.Path, filename)
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		return "", fmt.Errorf("create Rule source %s: %w", path, err)
-	}
-	_, writeErr := file.WriteString(ruleTemplate)
-	closeErr := file.Close()
-	if writeErr != nil {
-		_ = os.Remove(path)
-		return "", fmt.Errorf("write Rule source %s: %w", path, writeErr)
-	}
-	if closeErr != nil {
-		_ = os.Remove(path)
-		return "", fmt.Errorf("close Rule source %s: %w", path, closeErr)
-	}
-	return path, nil
-}
-
-func RenameSourceRule(rule RuleSummary, filename string) (string, error) {
-	if rule.SourcePath == "" {
-		return "", errors.New("Rule source path is required")
-	}
-	if !ruleFilenamePattern.MatchString(filename) || filepath.Base(filename) != filename {
-		return "", fmt.Errorf("invalid Rule filename %q", filename)
-	}
-	destination := filepath.Join(filepath.Dir(rule.SourcePath), filename)
-	if destination == rule.SourcePath {
-		return destination, nil
-	}
-	if _, err := os.Lstat(destination); err == nil {
-		return "", fmt.Errorf("Rule source already exists: %s", destination)
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", err
-	}
-	if err := os.Rename(rule.SourcePath, destination); err != nil {
-		return "", fmt.Errorf("rename Rule source %s to %s: %w", rule.SourcePath, destination, err)
-	}
-	return destination, nil
 }
 
 func DeleteSourceRule(rule RuleSummary) error {
