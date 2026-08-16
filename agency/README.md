@@ -4,6 +4,8 @@ Agent rule과 skill source를 Claude, Codex, Antigravity, OpenCode, Pi runtime�
 
 ## 설치 및 실행
 
+Agency는 source 편집기로 [Helix](https://helix-editor.com/)의 `hx` command를 사용합니다. 일반 실행 전에 `hx`가 `PATH`에 있는지 검사하며, 없으면 config를 읽거나 TUI를 시작하지 않습니다.
+
 ```bash
 go install ./cmd/agency
 agency
@@ -87,8 +89,8 @@ Skill directory명과 `SKILL.md` frontmatter의 `name`은 같아야 합니다. �
 
 상단의 `Agents`, `Rules`, `Skills`는 책임이 분리되어 있습니다.
 
-- `Rules`: 설정된 Rule source의 파일을 조회, 생성, 수정, 이름 변경, 삭제합니다.
+- `Rules`: 설정된 Rule source의 파일을 조회, 생성, 수정, 삭제합니다.
 - `Skills`: 설정된 Skill source의 bundle을 조회, 생성, 수정, 이름 변경, 삭제합니다.
 - `Agents`: 선택한 Agent에 Rule과 Skill을 적용하고 runtime 상태를 비교하거나 제거합니다. `Usage`는 이후 사용량 수집 기능을 위한 영역입니다.
 
-`Rules`와 `Skills`에서 `n`으로 새 source 항목을 만들고, `Enter`로 action을 선택합니다. 수정은 `$VISUAL`, 없으면 `$EDITOR`를 사용합니다. `v`는 선택 항목을 빠르게 열고 `R`은 어느 화면에서든 source와 runtime 상태를 다시 읽습니다.
+`Rules`와 `Skills`에서 `n`으로 새 source 항목을 만들고, `Enter`로 action을 선택합니다. 수정은 `hx`를 사용합니다. `v`는 선택 항목을 빠르게 열고 `R`은 어느 화면에서든 source와 runtime 상태를 다시 읽습니다.

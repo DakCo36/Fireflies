@@ -9,6 +9,7 @@ import (
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
+	"gitlab.com/wonjaek36/fireflies/agency/internal/editor"
 )
 
 const version = "0.0.1"
@@ -73,6 +74,9 @@ Options:
 }
 
 func run(values options, startTUI StartTUI) error {
+	if err := editor.Require(); err != nil {
+		return err
+	}
 	path := values.configPath
 	if path == "" {
 		var err error
