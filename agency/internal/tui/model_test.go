@@ -1,10 +1,14 @@
 package tui_test
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -12,6 +16,7 @@ import (
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/config"
 	"gitlab.com/wonjaek36/fireflies/agency/internal/tui"
+	"gitlab.com/wonjaek36/fireflies/agency/internal/usage"
 )
 
 func TestModelShowsConfiguredAgentsWithoutInstallationDetection(t *testing.T) {
@@ -579,13 +584,185 @@ func TestModelShowsRefreshFailure(t *testing.T) {
 	}
 }
 
-func TestModelOpensUsagePlaceholder(t *testing.T) {
-	model := sizedModel(t, testAgency(t))
+func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
+	agency := testAgency(t)
+	reader := &stubUsageReader{snapshot: usage.Snapshot{
+		AgentID:      "codex",
+		AccountEmail: "wonjae.kim@bucketplace.net",
+		AccountPlan:  "pro",
+		UpdatedAt:    time.Now().Add(-2 * time.Minute),
+		Limits: []usage.Limit{{
+			ID:   "codex",
+			Name: "General",
+			Windows: []usage.Window{
+				{Kind: "Primary", UsedPercent: 27, Duration: 5 * time.Hour, ResetsAt: time.Now().Add(3*time.Hour + 12*time.Minute)},
+				{Kind: "Secondary", UsedPercent: 59, Duration: 7 * 24 * time.Hour, ResetsAt: time.Now().Add(2*24*time.Hour + 8*time.Hour)},
+			},
+		}},
+	}}
+	agency.Usage = reader
+	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyTab))
+	updated, command := model.Update(key(tea.KeyTab))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("entering Usage did not start a read")
+	}
+	updated, refreshCommand := model.Update(command())
+	model = updated.(*tui.Model)
+	if refreshCommand == nil {
+		t.Fatal("loaded Usage did not schedule automatic refresh")
+	}
+	view := model.View().Content
+	if height := len(strings.Split(ansi.Strip(view), "\n")); height != 30 {
+		t.Fatalf("Usage view height = %d, want 30:\n%s", height, view)
+	}
+	for _, value := range []string{"Codex · General", "5h", "73% left", "Weekly", "41% left", "resets in", "Synced 2m ago", "Auto refresh 1m"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("Usage view missing %q:\n%s", value, view)
+		}
+	}
+	if !strings.Contains(ansi.Strip(view), "wonjae.kim@bucketplace.net · Pro│\n│Codex · General") {
+		t.Fatalf("Usage account and quota header are not on separate lines:\n%s", view)
+	}
+	barWidth := 0
+	for _, field := range strings.Fields(ansi.Strip(view)) {
+		if strings.ContainsAny(field, "█▏▎▍▌▋▊▉░") {
+			barWidth = utf8.RuneCountInString(field)
+			break
+		}
+	}
+	if barWidth != 33 {
+		t.Fatalf("Usage bar width = %d, want 33 (30%% of 110 columns):\n%s", barWidth, view)
+	}
+	if reader.calls != 1 {
+		t.Fatalf("Usage reads = %d, want 1", reader.calls)
+	}
+
+	updated, command = model.Update(key('R'))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("R did not refresh Usage")
+	}
+	model = update(model, command())
+	if reader.calls != 2 {
+		t.Fatalf("Usage reads after R = %d, want 2", reader.calls)
+	}
+
+	model = update(model, key(tea.KeyEnter))
+	view = model.View().Content
+	if strings.Contains(view, "Enter details") || strings.Contains(view, "Usage details") {
+		t.Fatalf("Usage still exposes detail view:\n%s", view)
+	}
+	if !strings.Contains(view, "Codex · General") {
+		t.Fatalf("Enter left Usage view:\n%s", view)
+	}
+}
+
+func TestModelKeepsUsageHeaderAndFooterSpacingWithoutAccount(t *testing.T) {
+	agency := testAgency(t)
+	agency.Config.Agents[0].ID = "claude"
+	agency.Config.Agents[0].Name = "Claude"
+	agency.Agents.Items[0].Name = "Claude"
+	agency.Usage = &stubUsageReader{snapshot: usage.Snapshot{
+		AgentID:   "claude",
+		UpdatedAt: time.Now(),
+		Limits: []usage.Limit{{
+			ID:   "claude",
+			Name: "All Models",
+			Windows: []usage.Window{
+				{Kind: "Primary", UsedPercent: 25, Duration: 5 * time.Hour},
+				{Kind: "Secondary", UsedPercent: 50, Duration: 7 * 24 * time.Hour},
+			},
+		}},
+	}}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyTab))
-	if !strings.Contains(model.View().Content, "Usage data is not available yet") {
-		t.Fatalf("Usage placeholder missing:\n%s", model.View().Content)
+	updated, command := model.Update(key(tea.KeyTab))
+	model = updated.(*tui.Model)
+	model = update(model, command())
+
+	lines := strings.Split(ansi.Strip(model.View().Content), "\n")
+	titleLine := lineContaining(lines, "Claude · All Models")
+	footerLine := lineContaining(lines, "R Refresh · Auto refresh 1m")
+	if titleLine < 2 {
+		t.Fatalf("Usage title line = %d, want account row reserved:\n%s", titleLine, model.View().Content)
+	}
+	if footerLine != len(lines)-2 {
+		t.Fatalf("Usage footer line = %d, want %d:\n%s", footerLine, len(lines)-2, model.View().Content)
+	}
+}
+
+func TestModelRendersFractionalRemainingPercentage(t *testing.T) {
+	agency := testAgency(t)
+	agency.Config.Agents[0].ID = "antigravity"
+	agency.Config.Agents[0].Name = "Antigravity"
+	agency.Agents.Items[0].Name = "Antigravity"
+	agency.Usage = &stubUsageReader{snapshot: usage.Snapshot{
+		AgentID: "antigravity",
+		Limits: []usage.Limit{{
+			ID:      "gemini",
+			Name:    "Gemini Models",
+			Windows: []usage.Window{{UsedPercent: 0.11, Duration: 5 * time.Hour}},
+		}},
+	}}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyTab))
+	updated, command := model.Update(key(tea.KeyTab))
+	model = updated.(*tui.Model)
+	model = update(model, command())
+
+	view := ansi.Strip(model.View().Content)
+	if !strings.Contains(view, "99.89% left") {
+		t.Fatalf("fractional remaining percentage missing:\n%s", view)
+	}
+	if strings.Contains(view, "Models & Quota") || strings.Contains(view, "Models within this group") {
+		t.Fatalf("Usage contains unintended detailed layout:\n%s", view)
+	}
+	lines := strings.Split(view, "\n")
+	if footerLine := lineContaining(lines, "R Refresh · Auto refresh 1m"); footerLine != len(lines)-2 {
+		t.Fatalf("Usage footer line = %d, want %d:\n%s", footerLine, len(lines)-2, view)
+	}
+}
+
+func lineContaining(lines []string, value string) int {
+	for index, line := range lines {
+		if strings.Contains(line, value) {
+			return index
+		}
+	}
+	return -1
+}
+
+type stubUsageReader struct {
+	snapshot usage.Snapshot
+	err      error
+	calls    int
+}
+
+func (reader *stubUsageReader) Read(_ context.Context, _ string) (usage.Snapshot, error) {
+	reader.calls++
+	return reader.snapshot, reader.err
+}
+
+func TestModelShowsUnsupportedUsageWithoutFailing(t *testing.T) {
+	agency := testAgency(t)
+	agency.Usage = &stubUsageReader{err: fmt.Errorf("%w: no supported quota source", usage.ErrUnavailable)}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyTab))
+	updated, command := model.Update(key(tea.KeyTab))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("entering Usage did not start a read")
+	}
+	model = update(model, command())
+	view := model.View().Content
+	if !strings.Contains(view, "Usage unavailable") || !strings.Contains(view, "no supported quota source") {
+		t.Fatalf("unavailable Usage missing:\n%s", view)
 	}
 }
 

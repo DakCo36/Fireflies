@@ -91,6 +91,34 @@ Skill directory명과 `SKILL.md` frontmatter의 `name`은 같아야 합니다. �
 
 - `Rules`: 설정된 Rule source의 파일을 조회, 생성, 수정, 삭제합니다.
 - `Skills`: 설정된 Skill source의 bundle을 조회, 생성, 수정, 이름 변경, 삭제합니다.
-- `Agents`: 선택한 Agent에 Rule과 Skill을 적용하고 runtime 상태를 비교하거나 제거합니다. `Usage`는 이후 사용량 수집 기능을 위한 영역입니다.
+- `Agents`: 선택한 Agent에 Rule과 Skill을 적용하고 runtime 상태를 비교하거나 제거합니다. `Usage`에서 지원 Agent의 quota를 확인합니다.
 
 `Rules`와 `Skills`에서 `n`으로 새 source 항목을 만들고, `Enter`로 action을 선택합니다. 수정은 `hx`를 사용합니다. `v`는 선택 항목을 빠르게 열고 `R`은 어느 화면에서든 source와 runtime 상태를 다시 읽습니다.
+
+## Usage 수집
+
+Codex는 App Server에서 account와 quota를 직접 조회합니다. Claude와 Antigravity는 각 CLI가 제공하는 status line JSON을 local cache에 저장한 뒤 읽습니다. `agency`가 `PATH`에 있는 상태에서 다음 설정을 추가합니다.
+
+Claude `~/.claude/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "agency usage collect claude"
+  }
+}
+```
+
+Antigravity `~/.gemini/antigravity-cli/settings.json`:
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "agency usage collect antigravity"
+  }
+}
+```
+
+collector는 token을 소비하지 않으며 status line payload를 user cache directory 아래에 mode `0600`으로 저장합니다. Claude나 Antigravity가 payload를 갱신해야 Agency의 Usage도 갱신됩니다. 기존 custom status line command가 있다면 overwrite하지 말고 별도 wrapper에서 payload를 두 command에 전달해야 합니다.
