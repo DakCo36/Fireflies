@@ -56,7 +56,8 @@ const (
 	usageBarWidthPercent        = 30
 	usageBarMinimumWidth        = 10
 	usageRefreshInterval        = time.Minute
-	usageFrameChromeHeight      = 3
+	usageFrameChromeHeight      = 4
+	pagerViewportChromeHeight   = 4
 	percentageTotal             = 100
 	fractionalBlockParts        = 8
 )
@@ -71,6 +72,8 @@ const (
 	skillsTab
 )
 
+const primaryTabCount = int(skillsTab) + 1
+
 type detailTab int
 
 const (
@@ -78,6 +81,8 @@ const (
 	agentSkillsTab
 	usageTab
 )
+
+const detailTabCount = int(usageTab) + 1
 
 type ruleSourceFocus int
 
@@ -103,6 +108,11 @@ type usageLoadedMsg struct {
 
 type usageRefreshMsg struct {
 	generation int
+}
+
+type keyHint struct {
+	key   string
+	label string
 }
 
 type Model struct {
@@ -179,7 +189,7 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		model.height = max(1, message.Height)
 		if model.pagerOpen {
 			model.pager.SetWidth(max(1, model.width-2))
-			model.pager.SetHeight(max(1, model.height-2))
+			model.pager.SetHeight(max(1, model.height-pagerViewportChromeHeight))
 		}
 	case tea.KeyPressMsg:
 		if message.String() == "ctrl+c" {
@@ -241,20 +251,10 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		switch message.String() {
 		case "q":
 			model.confirmQuit = true
-		case "tab":
-			if model.detailOpen {
-				leavingUsage := model.detailTab == usageTab
-				model.detailTab = (model.detailTab + 1) % 3
-				if leavingUsage {
-					model.usageGeneration++
-				}
-				if model.detailTab == usageTab {
-					return model, model.loadUsage()
-				}
-			} else {
-				model.activeTab = (model.activeTab + 1) % 3
-				model.persistState()
-			}
+		case "l":
+			return model, model.moveTab(1)
+		case "h":
+			return model, model.moveTab(-1)
 		case "down", "j":
 			model.moveDown()
 		case "up", "k":
@@ -363,13 +363,30 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	return model, nil
 }
 
+func (model *Model) moveTab(direction int) tea.Cmd {
+	if model.detailOpen {
+		leavingUsage := model.detailTab == usageTab
+		next := (int(model.detailTab) + direction + detailTabCount) % detailTabCount
+		model.detailTab = detailTab(next)
+		if leavingUsage {
+			model.usageGeneration++
+		}
+		if model.detailTab == usageTab {
+			return model.loadUsage()
+		}
+		return nil
+	}
+
+	next := (int(model.activeTab) + direction + primaryTabCount) % primaryTabCount
+	model.activeTab = primaryTab(next)
+	model.persistState()
+	return nil
+}
+
 func (model *Model) View() tea.View {
 	if model.pagerOpen {
-		view := tea.NewView(bordered(
-			model.pagerTitle+"  j/k scroll  PgUp/PgDn  q close",
-			model.pager.View(),
-			model.width,
-		))
+		panel := bordered(model.pagerTitle, model.pager.View(), model.width)
+		view := tea.NewView(panel + "\n" + model.renderKeyHints())
 		view.AltScreen = true
 		return view
 	}
@@ -383,26 +400,26 @@ func (model *Model) View() tea.View {
 	default:
 		content = model.renderSkillSources()
 	}
-	background := header + "\n" + content
+	background := header + "\n" + content + "\n" + model.renderKeyHints()
 	modal := ""
 	if model.errorMessage != "" {
-		modal = bordered("Error", model.errorMessage+"\n\nPress any key to close", min(model.width, max(50, model.width*70/100)))
+		modal = bordered("Error", model.errorMessage, min(model.width, max(50, model.width*70/100)))
 	} else if model.inputOpen {
 		content := "> " + model.inputValue + "█"
 		if model.inputError != "" {
 			content += "\n\n" + lipgloss.NewStyle().Foreground(lipgloss.Color("#ff5f5f")).Render(model.inputError)
 		}
-		modal = bordered(model.inputTitle, content+"\n\nEnter submit  Esc cancel", min(model.width, max(50, model.width*70/100)))
+		modal = bordered(model.inputTitle, content, min(model.width, max(50, model.width*70/100)))
 	} else if model.confirmQuit {
 		modal = bordered(
 			"Confirm",
-			"Exit Agency?\n\nPress y to confirm, any other key to cancel",
+			"Exit Agency?",
 			min(model.width, max(30, model.width*65/100)),
 		)
 	} else if model.confirmAction != "" {
 		modal = bordered(
 			"Confirm",
-			model.confirmMessage+"\n\nPress y to confirm, any other key to cancel",
+			model.confirmMessage,
 			min(model.width, max(30, model.width*65/100)),
 		)
 	} else if model.actionOpen {
@@ -414,6 +431,118 @@ func (model *Model) View() tea.View {
 	view := tea.NewView(background)
 	view.AltScreen = true
 	return view
+}
+
+func (model *Model) renderKeyHints() string {
+	hints := model.keyHints()
+	keyStyle := lipgloss.NewStyle().Bold(true)
+	labelStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#aeb0b8"))
+	line := ""
+	for _, hint := range hints {
+		segment := keyStyle.Render(hint.key) + " " + labelStyle.Render(hint.label)
+		candidate := segment
+		if line != "" {
+			candidate = line + "    " + segment
+		}
+		if lipgloss.Width(candidate) > model.width {
+			break
+		}
+		line = candidate
+	}
+	if line == "" && len(hints) > 0 {
+		line = keyStyle.Render(hints[0].key) + " " + labelStyle.Render(hints[0].label)
+	}
+	return ansi.Truncate(line, model.width, "")
+}
+
+func (model *Model) keyHints() []keyHint {
+	if model.pagerOpen {
+		return []keyHint{
+			{key: "↑↓", label: "Scroll"},
+			{key: "PgUp/PgDn", label: "Page"},
+			{key: "Enter/Esc/Q", label: "Close"},
+		}
+	}
+	if model.errorMessage != "" {
+		return []keyHint{{key: "Any key", label: "Close"}}
+	}
+	if model.confirmQuit || model.confirmAction != "" {
+		return []keyHint{
+			{key: "Y", label: "Confirm"},
+			{key: "Any other key", label: "Cancel"},
+		}
+	}
+	if model.inputOpen {
+		return []keyHint{
+			{key: "Enter", label: "Submit"},
+			{key: "Esc", label: "Cancel"},
+		}
+	}
+	if model.actionOpen {
+		return []keyHint{
+			{key: "←→", label: "Navigate"},
+			{key: "Enter", label: "Select"},
+			{key: "Esc/Q", label: "Close"},
+		}
+	}
+	if model.activeTab == agentTab && model.detailOpen {
+		if model.detailTab == usageTab {
+			return []keyHint{
+				{key: "H/L", label: "Tabs"},
+				{key: "Esc", label: "Back"},
+				{key: "R", label: "Refresh"},
+				{key: "Q", label: "Quit"},
+			}
+		}
+		return []keyHint{
+			{key: "↑↓", label: "Navigate"},
+			{key: "Enter", label: "Actions"},
+			{key: "V", label: "View"},
+			{key: "H/L", label: "Tabs"},
+			{key: "Esc", label: "Back"},
+			{key: "R", label: "Refresh"},
+			{key: "Q", label: "Quit"},
+		}
+	}
+	if model.activeTab == skillsTab {
+		return []keyHint{
+			{key: "↑↓", label: "Navigate"},
+			{key: "Enter", label: "Actions"},
+			{key: "V", label: "View"},
+			{key: "N", label: "New"},
+			{key: "H/L", label: "Tabs"},
+			{key: "R", label: "Refresh"},
+			{key: "Q", label: "Quit"},
+		}
+	}
+	if model.activeTab == ruleSourcesTab {
+		if model.ruleFocus == ruleListFocus {
+			return []keyHint{
+				{key: "↑↓", label: "Navigate"},
+				{key: "Enter", label: "Edit"},
+				{key: "V", label: "View"},
+				{key: "D", label: "Delete"},
+				{key: "Esc", label: "Back"},
+				{key: "H/L", label: "Tabs"},
+				{key: "R", label: "Refresh"},
+				{key: "Q", label: "Quit"},
+			}
+		}
+		return []keyHint{
+			{key: "↑↓", label: "Navigate"},
+			{key: "Enter", label: "Rules"},
+			{key: "H/L", label: "Tabs"},
+			{key: "R", label: "Refresh"},
+			{key: "Q", label: "Quit"},
+		}
+	}
+	return []keyHint{
+		{key: "↑↓", label: "Navigate"},
+		{key: "Enter", label: "Open"},
+		{key: "H/L", label: "Tabs"},
+		{key: "R", label: "Refresh"},
+		{key: "Q", label: "Quit"},
+	}
 }
 
 func centeredOverlay(background, modal string, width, height int) string {
@@ -489,7 +618,7 @@ func (model *Model) renderActionMenu() string {
 		}
 		buttons = append(buttons, label)
 	}
-	content := "Choose an action\nh/l move  Enter select  Esc cancel\n\n" + strings.Join(buttons, " ")
+	content := "Choose an action\n\n" + strings.Join(buttons, " ")
 	return bordered(model.actionTitle, content, min(model.width, max(30, model.width*70/100)))
 }
 
@@ -729,10 +858,10 @@ func (model *Model) renderUsage(agentName string) string {
 		return model.renderUsageFrame("Loading Usage…")
 	}
 	if model.usageError != nil {
-		return model.renderUsageFrameWithFooter("Usage unavailable\n"+model.usageError.Error(), "R Refresh · Auto refresh 1m")
+		return model.renderUsageFrameWithFooter("Usage unavailable\n"+model.usageError.Error(), "Auto refresh 1m")
 	}
 	if model.usageAgentID != model.selectedAgentID() || len(model.usageSnapshot.Limits) == 0 {
-		return model.renderUsageFrameWithFooter("No quota windows returned.", "R Refresh · Auto refresh 1m")
+		return model.renderUsageFrameWithFooter("No quota windows returned.", "Auto refresh 1m")
 	}
 	sections := make([]string, 0, len(model.usageSnapshot.Limits))
 	barWidth := max(usageBarMinimumWidth, model.width*usageBarWidthPercent/percentageTotal)
@@ -765,7 +894,7 @@ func (model *Model) renderUsage(agentName string) string {
 	} else {
 		content = "\n" + content
 	}
-	footer := "R Refresh · Auto refresh 1m"
+	footer := "Auto refresh 1m"
 	if synced := usageSyncLabel(model.usageSnapshot.UpdatedAt, time.Now()); synced != "" {
 		footer = synced + " · " + footer
 	}
@@ -804,7 +933,7 @@ func (model *Model) renderUsageFrame(content string) string {
 	return lipgloss.NewStyle().
 		Border(lipgloss.NormalBorder()).
 		Width(max(1, model.width-2)).
-		Height(max(1, model.height-1)).
+		Height(max(1, model.height-2)).
 		Render(content)
 }
 
@@ -975,7 +1104,7 @@ func (model *Model) renderSkillSources() string {
 		rows = append(rows, table.Row{name, status})
 	}
 	title := fmt.Sprintf("Skills — %d sources", len(model.agency.Config.SkillSources))
-	return renderTable(title, columns, rows, model.skillRow, model.width, model.height-2)
+	return renderTable(title, columns, rows, model.skillRow, model.width, model.height-3)
 }
 
 func renderTable(title string, columns []table.Column, rows []table.Row, selected, width, height int) string {
@@ -1440,7 +1569,7 @@ func (model *Model) openPager(path, title string) {
 func (model *Model) openContentPager(content, title string) {
 	model.pager = viewport.New(
 		viewport.WithWidth(max(1, model.width-2)),
-		viewport.WithHeight(max(1, model.height-2)),
+		viewport.WithHeight(max(1, model.height-pagerViewportChromeHeight)),
 	)
 	model.pager.SoftWrap = false
 	model.pager.SetContent(content)
@@ -1547,7 +1676,7 @@ func (model *Model) openSkillDiff(leftDirectory, rightDirectory, title string) {
 	}
 	model.pager = viewport.New(
 		viewport.WithWidth(max(1, model.width-2)),
-		viewport.WithHeight(max(1, model.height-2)),
+		viewport.WithHeight(max(1, model.height-pagerViewportChromeHeight)),
 	)
 	model.pager.SoftWrap = false
 	model.pager.SetContent(renderDiff(BuildDiffRows(left, right), model.width))
