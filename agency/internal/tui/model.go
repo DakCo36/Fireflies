@@ -99,6 +99,13 @@ const (
 	ruleListFocus
 )
 
+type skillSourceFocus int
+
+const (
+	skillSetFocus skillSourceFocus = iota
+	skillListFocus
+)
+
 type uiState struct {
 	PrimaryTab string `json:"primary_tab"`
 }
@@ -131,6 +138,7 @@ const (
 	sourceRuleTableID  tableID = "source-rules"
 	agentRuleTableID   tableID = "agent-rules"
 	agentSkillTableID  tableID = "agent-skills"
+	skillSetTableID    tableID = "skill-sets"
 	skillSourceTableID tableID = "skill-sources"
 )
 
@@ -145,7 +153,9 @@ type Model struct {
 	ruleSetRow      int
 	sourceRuleRow   int
 	ruleFocus       ruleSourceFocus
+	skillSetRow     int
 	skillRow        int
+	skillFocus      skillSourceFocus
 	agentSkillRow   int
 	confirmQuit     bool
 	confirmAction   string
@@ -162,7 +172,6 @@ type Model struct {
 	inputError      string
 	inputValue      string
 	inputSource     config.NamedPath
-	pendingCreate   string
 	pendingRuleEdit *agent.RuleEdit
 	errorMessage    string
 	pagerOpen       bool
@@ -299,11 +308,20 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 					return model, model.beginRuleSourceEdit()
 				}
 			} else if model.activeTab == skillsTab {
-				model.openSkillSourceAction()
+				if model.skillFocus == skillSetFocus {
+					if len(model.selectedSkillSetRows()) > 0 {
+						model.skillFocus = skillListFocus
+						model.skillRow = 0
+					}
+				} else {
+					model.openSkillSourceAction()
+				}
 			}
 		case "esc":
 			if model.activeTab == ruleSourcesTab && model.ruleFocus == ruleListFocus {
 				model.ruleFocus = ruleSetFocus
+			} else if model.activeTab == skillsTab && model.skillFocus == skillListFocus {
+				model.skillFocus = skillSetFocus
 			} else if model.detailOpen {
 				if model.detailTab == usageTab {
 					model.usageGeneration++
@@ -322,7 +340,9 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return model, model.loadUsage()
 			}
 		case "v":
-			model.openSelectedContent()
+			if model.activeTab != skillsTab || model.skillFocus == skillListFocus {
+				model.openSelectedContent()
+			}
 		case "n":
 			if model.activeTab == skillsTab {
 				model.beginSourceCreate()
@@ -526,10 +546,21 @@ func (model *Model) keyHints() []keyHint {
 		}
 	}
 	if model.activeTab == skillsTab {
+		if model.skillFocus == skillListFocus {
+			return []keyHint{
+				{key: "↑↓", label: "Navigate"},
+				{key: "Enter", label: "Actions"},
+				{key: "V", label: "View"},
+				{key: "N", label: "New"},
+				{key: "Esc", label: "Back"},
+				{key: "H/L", label: "Tabs"},
+				{key: "R", label: "Refresh"},
+				{key: "Q", label: "Quit"},
+			}
+		}
 		return []keyHint{
 			{key: "↑↓", label: "Navigate"},
-			{key: "Enter", label: "Actions"},
-			{key: "V", label: "View"},
+			{key: "Enter", label: "Skills"},
 			{key: "N", label: "New"},
 			{key: "H/L", label: "Tabs"},
 			{key: "R", label: "Refresh"},
@@ -802,6 +833,21 @@ func (model *Model) ruleSetCounts(sourceName string) (int, int) {
 		}
 		count++
 		if rule.Status == agent.Invalid {
+			invalid++
+		}
+	}
+	return count, invalid
+}
+
+func (model *Model) skillSetCounts(sourceName string) (int, int) {
+	count := 0
+	invalid := 0
+	for _, row := range model.agency.Skills.SourceRows() {
+		if row.SourceName != sourceName {
+			continue
+		}
+		count++
+		if row.ValidationError != "" {
 			invalid++
 		}
 	}
@@ -1111,6 +1157,34 @@ func ruleDisplayName(rule agent.RuleSummary) string {
 }
 
 func (model *Model) renderSkillSources() string {
+	setColumns := []table.Column{
+		{Title: "Name", Width: 16},
+		{Title: "Path", Width: max(12, model.width-52)},
+		{Title: "Skills", Width: 7},
+		{Title: "Invalid", Width: 9},
+	}
+	setRows := make([]table.Row, 0, len(model.agency.Config.SkillSources))
+	for _, source := range model.agency.Config.SkillSources {
+		skillCount, invalidCount := model.skillSetCounts(source.Name)
+		setRows = append(setRows, table.Row{
+			source.Name,
+			displayPath(source.Path),
+			fmt.Sprint(skillCount),
+			fmt.Sprint(invalidCount),
+		})
+	}
+	setHeight := min(max(6, len(setRows)+4), max(6, model.height/3))
+	sets := model.renderTableWithFocus(
+		skillSetTableID,
+		"Skill Sets",
+		setColumns,
+		setRows,
+		model.skillSetRow,
+		model.width,
+		setHeight,
+		model.skillFocus == skillSetFocus,
+	)
+
 	availableWidth := max(
 		skillColumnMinimumWidth+skillPathMinimumWidth,
 		model.width-skillStatusColumnWidth-skillSourceTableOverhead,
@@ -1122,7 +1196,7 @@ func (model *Model) renderSkillSources() string {
 		{Title: skillPathColumnTitle, Width: pathWidth},
 		{Title: "Status", Width: skillStatusColumnWidth},
 	}
-	sourceRows := model.agency.Skills.SourceRows()
+	sourceRows := model.selectedSkillSetRows()
 	rows := make([]table.Row, 0, len(sourceRows))
 	for _, row := range sourceRows {
 		name := row.DisplayName
@@ -1135,8 +1209,21 @@ func (model *Model) renderSkillSources() string {
 		}
 		rows = append(rows, table.Row{name, relativePath, status})
 	}
-	title := fmt.Sprintf("Skills — %d sources", len(model.agency.Config.SkillSources))
-	return model.renderTable(skillSourceTableID, title, columns, rows, model.skillRow, model.width, model.height-3)
+	title := "Skills"
+	if selectedSet := model.selectedSkillSet(); selectedSet != nil {
+		title += " — " + selectedSet.Name
+	}
+	skillHeight := max(6, model.height-2-lipgloss.Height(sets)-1)
+	return sets + "\n" + model.renderTableWithFocus(
+		skillSourceTableID,
+		title,
+		columns,
+		rows,
+		model.skillRow,
+		model.width,
+		skillHeight,
+		model.skillFocus == skillListFocus,
+	)
 }
 
 func (model *Model) renderTable(id tableID, title string, columns []table.Column, rows []table.Row, selected, width, height int) string {
@@ -1258,8 +1345,29 @@ func (model *Model) selectedRuleSetRules() []agent.RuleSummary {
 	return rules
 }
 
+func (model *Model) selectedSkillSet() *config.NamedPath {
+	if model.skillSetRow < 0 || model.skillSetRow >= len(model.agency.Config.SkillSources) {
+		return nil
+	}
+	return &model.agency.Config.SkillSources[model.skillSetRow]
+}
+
+func (model *Model) selectedSkillSetRows() []skills.TableRow {
+	selected := model.selectedSkillSet()
+	if selected == nil {
+		return nil
+	}
+	rows := make([]skills.TableRow, 0)
+	for _, row := range model.agency.Skills.SourceRows() {
+		if row.SourceName == selected.Name {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
 func (model *Model) openSkillSourceAction() {
-	rows := model.agency.Skills.SourceRows()
+	rows := model.selectedSkillSetRows()
 	if model.skillRow < 0 || model.skillRow >= len(rows) {
 		return
 	}
@@ -1270,7 +1378,7 @@ func (model *Model) openSkillSourceAction() {
 }
 
 func (model *Model) selectedSourceSkill() *skills.TableRow {
-	rows := model.agency.Skills.SourceRows()
+	rows := model.selectedSkillSetRows()
 	if model.skillRow < 0 || model.skillRow >= len(rows) {
 		return nil
 	}
@@ -1324,10 +1432,6 @@ func (model *Model) handleActionKey(message tea.KeyPressMsg) (tea.Model, tea.Cmd
 }
 
 func (model *Model) executeAction(choice string) tea.Cmd {
-	if model.pendingCreate != "" {
-		model.selectCreateSource(choice)
-		return nil
-	}
 	if model.activeTab == skillsTab {
 		return model.executeSkillSourceAction(choice)
 	}
@@ -1372,36 +1476,11 @@ func (model *Model) beginSourceCreate() {
 	if model.activeTab != skillsTab {
 		return
 	}
-	sources := model.agency.Config.SkillSources
-	if len(sources) == 0 {
+	selected := model.selectedSkillSet()
+	if selected == nil {
 		return
 	}
-	if len(sources) == 1 {
-		model.openSkillCreateInput(sources[0])
-		return
-	}
-	model.pendingCreate = "skill"
-	model.actionOpen = true
-	model.actionTitle = "Choose Skill source"
-	model.actionChoices = make([]string, 0, len(sources)+1)
-	for _, source := range sources {
-		model.actionChoices = append(model.actionChoices, source.Name)
-	}
-	model.actionChoices = append(model.actionChoices, "cancel")
-	model.actionIndex = 0
-}
-
-func (model *Model) selectCreateSource(choice string) {
-	model.pendingCreate = ""
-	if choice == "cancel" {
-		return
-	}
-	for _, source := range model.agency.Config.SkillSources {
-		if source.Name == choice {
-			model.openSkillCreateInput(source)
-			return
-		}
-	}
+	model.openSkillCreateInput(*selected)
 }
 
 func (model *Model) openSkillCreateInput(source config.NamedPath) {
@@ -1819,7 +1898,14 @@ func (model *Model) moveDown() {
 		}
 		return
 	}
-	model.skillRow = nextIndex(model.skillRow, len(model.agency.Skills.SourceRows()))
+	if model.activeTab == skillsTab {
+		if model.skillFocus == skillSetFocus {
+			model.skillSetRow = nextIndex(model.skillSetRow, len(model.agency.Config.SkillSources))
+			model.skillRow = 0
+		} else {
+			model.skillRow = nextIndex(model.skillRow, len(model.selectedSkillSetRows()))
+		}
+	}
 }
 
 func (model *Model) moveUp() {
@@ -1842,7 +1928,14 @@ func (model *Model) moveUp() {
 		}
 		return
 	}
-	model.skillRow = max(0, model.skillRow-1)
+	if model.activeTab == skillsTab {
+		if model.skillFocus == skillSetFocus {
+			model.skillSetRow = max(0, model.skillSetRow-1)
+			model.skillRow = 0
+		} else {
+			model.skillRow = max(0, model.skillRow-1)
+		}
+	}
 }
 
 func (model *Model) clampSelections() {
@@ -1855,7 +1948,8 @@ func (model *Model) clampSelections() {
 	}
 	model.ruleSetRow = clampIndex(model.ruleSetRow, len(model.agency.Config.RuleSources))
 	model.sourceRuleRow = clampIndex(model.sourceRuleRow, len(model.selectedRuleSetRules()))
-	model.skillRow = clampIndex(model.skillRow, len(model.agency.Skills.SourceRows()))
+	model.skillSetRow = clampIndex(model.skillSetRow, len(model.agency.Config.SkillSources))
+	model.skillRow = clampIndex(model.skillRow, len(model.selectedSkillSetRows()))
 }
 
 func nextIndex(current, count int) int {
