@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,10 +11,8 @@ import (
 	"time"
 
 	"charm.land/bubbles/v2/table"
-	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/alecthomas/chroma/v2/quick"
 	"github.com/charmbracelet/x/ansi"
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/agent"
@@ -57,15 +54,10 @@ const (
 	tableBorderHeight           = 2
 	tableHeaderHeight           = 1
 	deleteRuleAction            = "delete rule"
-	overwriteRuleAction         = "overwrite rule"
-	markdownLexer               = "markdown"
-	syntaxHighlightFormatter    = "terminal256"
-	syntaxHighlightTheme        = "dracula"
 	usageBarWidthPercent        = 30
 	usageBarMinimumWidth        = 10
 	usageRefreshInterval        = time.Minute
 	usageFrameChromeHeight      = 4
-	pagerViewportChromeHeight   = 4
 	percentageTotal             = 100
 	fractionalBlockParts        = 8
 )
@@ -111,6 +103,10 @@ type uiState struct {
 }
 
 type editorFinishedMsg struct {
+	err error
+}
+
+type viewerFinishedMsg struct {
 	err error
 }
 
@@ -174,9 +170,6 @@ type Model struct {
 	inputSource     config.NamedPath
 	pendingRuleEdit *agent.RuleEdit
 	errorMessage    string
-	pagerOpen       bool
-	pagerTitle      string
-	pager           viewport.Model
 	usageSnapshot   usage.Snapshot
 	usageError      error
 	usageAgentID    string
@@ -217,10 +210,6 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		model.width = max(1, message.Width)
 		model.height = max(1, message.Height)
-		if model.pagerOpen {
-			model.pager.SetWidth(max(1, model.width-2))
-			model.pager.SetHeight(max(1, model.height-pagerViewportChromeHeight))
-		}
 	case tea.KeyPressMsg:
 		if message.String() == "ctrl+c" {
 			return model, tea.Quit
@@ -228,16 +217,6 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		if model.errorMessage != "" {
 			model.errorMessage = ""
 			return model, nil
-		}
-		if model.pagerOpen {
-			switch message.String() {
-			case "q", "esc", "enter":
-				model.pagerOpen = false
-				return model, nil
-			}
-			var command tea.Cmd
-			model.pager, command = model.pager.Update(message)
-			return model, command
 		}
 		if model.inputOpen {
 			switch message.String() {
@@ -340,8 +319,10 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return model, model.loadUsage()
 			}
 		case "v":
-			if model.activeTab != skillsTab || model.skillFocus == skillListFocus {
-				model.openSelectedContent()
+			if model.activeTab == agentTab && model.detailOpen && model.detailTab == rulesTab {
+				return model, model.openSelectedAgentInstructions()
+			} else if model.activeTab != skillsTab || model.skillFocus == skillListFocus {
+				return model, model.openSelectedContent()
 			}
 		case "n":
 			if model.activeTab == skillsTab {
@@ -400,6 +381,10 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			return model, nil
 		}
 		model.clampSelections()
+	case viewerFinishedMsg:
+		if message.err != nil {
+			model.errorMessage = message.err.Error()
+		}
 	}
 	return model, nil
 }
@@ -425,12 +410,6 @@ func (model *Model) moveTab(direction int) tea.Cmd {
 }
 
 func (model *Model) View() tea.View {
-	if model.pagerOpen {
-		panel := bordered(model.pagerTitle, model.pager.View(), model.width)
-		view := tea.NewView(panel + "\n" + model.renderKeyHints())
-		view.AltScreen = true
-		return view
-	}
 	header := model.renderHeader()
 	var content string
 	switch model.activeTab {
@@ -497,13 +476,6 @@ func (model *Model) renderKeyHints() string {
 }
 
 func (model *Model) keyHints() []keyHint {
-	if model.pagerOpen {
-		return []keyHint{
-			{key: "↑↓", label: "Scroll"},
-			{key: "PgUp/PgDn", label: "Page"},
-			{key: "Enter/Esc/Q", label: "Close"},
-		}
-	}
 	if model.errorMessage != "" {
 		return []keyHint{{key: "Any key", label: "Close"}}
 	}
@@ -535,15 +507,23 @@ func (model *Model) keyHints() []keyHint {
 				{key: "Q", label: "Quit"},
 			}
 		}
-		return []keyHint{
+		hints := []keyHint{
 			{key: "↑↓", label: "Navigate"},
 			{key: "Enter", label: "Actions"},
-			{key: "V", label: "View"},
-			{key: "H/L", label: "Tabs"},
-			{key: "Esc", label: "Back"},
-			{key: "R", label: "Refresh"},
-			{key: "Q", label: "Quit"},
 		}
+		if model.detailTab == rulesTab {
+			if filename := model.selectedAgentInstructionFilename(); filename != "" {
+				hints = append(hints, keyHint{key: "V", label: "Show " + filename})
+			}
+		} else {
+			hints = append(hints, keyHint{key: "V", label: "View"})
+		}
+		return append(hints,
+			keyHint{key: "H/L", label: "Tabs"},
+			keyHint{key: "Esc", label: "Back"},
+			keyHint{key: "R", label: "Refresh"},
+			keyHint{key: "Q", label: "Quit"},
+		)
 	}
 	if model.activeTab == skillsTab {
 		if model.skillFocus == skillListFocus {
@@ -1309,6 +1289,14 @@ func (model *Model) selectedAgentExists() bool {
 	return model.agentRow >= 0 && model.agentRow < len(model.agency.Agents.Items)
 }
 
+func (model *Model) selectedAgentInstructionFilename() string {
+	selected := model.selectedAgent()
+	if selected == nil || selected.Rule.Path == "" {
+		return ""
+	}
+	return filepath.Base(selected.Rule.Path)
+}
+
 func (model *Model) selectedAgentID() string {
 	if model.agentRow < 0 || model.agentRow >= len(model.agency.Config.Agents) {
 		return ""
@@ -1396,15 +1384,15 @@ func (model *Model) openAgentSkillAction() {
 	}
 	row := rows[model.agentSkillRow]
 	status := row.Cells[1]
-	choices := []string{"view runtime", "delete", "cancel"}
+	choices := []string{"View", "Delete", "Cancel"}
 	if status == "missing" {
-		choices = []string{"copy", "view source", "cancel"}
+		choices = []string{"Copy", "View", "Cancel"}
 	} else if status == "invalid" {
-		choices = []string{"view source", "cancel"}
+		choices = []string{"View", "Cancel"}
 	} else if status == "overwrite" {
-		choices = []string{"overwrite", "view runtime", "diff", "view source", "delete", "cancel"}
-	} else if status == "ok" {
-		choices = []string{"view runtime", "diff", "view source", "delete", "cancel"}
+		choices = []string{"Overwrite", "Diff", "Delete", "Cancel"}
+	} else if status == "synced" {
+		choices = []string{"View", "Delete", "Cancel"}
 	}
 	model.actionOpen = true
 	model.actionTitle = status + " skill"
@@ -1436,38 +1424,50 @@ func (model *Model) executeAction(choice string) tea.Cmd {
 		return model.executeSkillSourceAction(choice)
 	}
 	if model.activeTab == agentTab && model.detailOpen && model.detailTab == rulesTab {
-		model.executeRuleAction(choice)
-		return nil
+		return model.executeRuleAction(choice)
 	}
 	switch choice {
-	case "copy":
+	case "Copy":
 		_, _ = model.agency.Skills.Copy(model.actionRow, model.actionTarget, false)
 		model.clampSelections()
-	case "overwrite", "delete":
+	case "View":
+		path := model.actionRow.SourcePath
+		if status := model.actionRow.Cells[1]; status == "synced" || status == "extra" {
+			path = model.actionRow.TargetPaths[model.actionTarget]
+		}
+		return model.openSkillViewer(path)
+	case "Overwrite":
+		if _, err := model.agency.Skills.Copy(model.actionRow, model.actionTarget, true); err != nil {
+			model.errorMessage = err.Error()
+			return nil
+		}
+		model.clampSelections()
+	case "Delete":
+		if model.actionRow.SourcePath != "" {
+			if _, err := model.agency.Skills.Delete(model.actionRow, model.actionTarget); err != nil {
+				model.errorMessage = err.Error()
+				return nil
+			}
+			model.clampSelections()
+			return nil
+		}
 		destination := model.actionRow.TargetPaths[model.actionTarget]
 		if destination == "" {
 			destination = model.actionRow.Skill
 		}
-		model.confirmAction = choice
-		if choice == "overwrite" {
-			model.confirmMessage = "Overwrite " + model.actionTarget + ":" + model.actionRow.Skill + " with " + model.actionRow.DisplayName + "?"
-		} else {
-			model.confirmMessage = "delete " + destination + "?"
-		}
-	case "diff":
-		model.openSkillDiff(
+		model.confirmAction = "delete"
+		model.confirmMessage = "delete " + destination + "?"
+	case "Diff":
+		return model.openSkillDiff(
 			model.actionRow.SourcePath,
 			model.actionRow.TargetPaths[model.actionTarget],
-			model.actionRow.Skill+" diff",
 		)
 	case "view source", "view runtime":
 		path := model.actionRow.SourcePath
-		title := "source"
 		if choice == "view runtime" {
 			path = model.actionRow.TargetPaths[model.actionTarget]
-			title = "runtime"
 		}
-		model.openSkillPager(path, title)
+		return model.openSkillViewer(path)
 	}
 	return nil
 }
@@ -1497,7 +1497,7 @@ func (model *Model) executeSkillSourceAction(choice string) tea.Cmd {
 	case "edit source":
 		return model.openEditor(filepath.Join(row.SourcePath, "SKILL.md"))
 	case "view source":
-		model.openSkillPager(row.SourcePath, row.DisplayName)
+		return model.openSkillViewer(row.SourcePath)
 	case "rename":
 		model.openInput("Rename Skill source (current: "+row.Skill+")", "rename skill", "")
 	case "delete source":
@@ -1511,6 +1511,28 @@ func (model *Model) openEditor(path string) tea.Cmd {
 	command := editor.Open(path)
 	return tea.Exec(command, func(err error) tea.Msg {
 		return editorFinishedMsg{err: err}
+	})
+}
+
+func (model *Model) openViewer(path string) tea.Cmd {
+	command, err := editor.View(path)
+	if err != nil {
+		model.errorMessage = err.Error()
+		return nil
+	}
+	return tea.Exec(command, func(err error) tea.Msg {
+		return viewerFinishedMsg{err: err}
+	})
+}
+
+func (model *Model) openContentViewer(filename, content string) tea.Cmd {
+	command, err := editor.ViewContent(filename, []byte(content))
+	if err != nil {
+		model.errorMessage = err.Error()
+		return nil
+	}
+	return tea.Exec(command, func(err error) tea.Msg {
+		return viewerFinishedMsg{err: err}
 	})
 }
 
@@ -1561,34 +1583,55 @@ func (model *Model) submitInput() tea.Cmd {
 	return nil
 }
 
-func (model *Model) executeRuleAction(choice string) {
+func (model *Model) executeRuleAction(choice string) tea.Cmd {
 	selected := model.selectedAgent()
 	rule := model.selectedRule()
 	if selected == nil || rule == nil {
-		return
+		return nil
 	}
 	switch choice {
-	case "copy":
+	case "Copy":
 		if agent.SyncRule(*selected, *rule, false) == nil {
 			_ = model.agency.Reload()
 			model.clampSelections()
 		}
-	case "overwrite":
-		model.confirmAction = overwriteRuleAction
-		model.confirmMessage = "Overwrite " + rule.Heading + " in Agent?"
-	case "delete from agent":
+	case "Overwrite":
+		if err := agent.SyncRule(*selected, *rule, true); err != nil {
+			model.errorMessage = err.Error()
+			return nil
+		}
+		if err := model.agency.Reload(); err != nil {
+			model.errorMessage = err.Error()
+			return nil
+		}
+		model.clampSelections()
+	case "Delete":
 		if rule.Registration != agent.Registered && rule.Registration != agent.Custom {
-			return
+			return nil
+		}
+		if rule.Registration == agent.Registered {
+			if err := agent.DeleteRule(*selected, *rule); err != nil {
+				model.errorMessage = err.Error()
+				return nil
+			}
+			if err := model.agency.Reload(); err != nil {
+				model.errorMessage = err.Error()
+				return nil
+			}
+			model.clampSelections()
+			return nil
 		}
 		model.confirmAction = deleteRuleAction
 		model.confirmMessage = "Delete " + rule.Heading + " from Agent?"
-	case "view source":
-		model.openSyntaxHighlightedPager(rule.SourceContent, rule.Heading+" · Home")
-	case "view agent":
-		model.openSelectedAgentRule()
-	case "diff":
-		model.openContentPager(renderUnifiedRuleDiff(*rule), rule.Heading+" · "+displayRuleStatus(*rule))
+	case "View":
+		if rule.SourcePath == "" {
+			return model.openSelectedAgentRule()
+		}
+		return model.openViewer(rule.SourcePath)
+	case "Diff":
+		return model.openContentViewer("rule.diff", renderUnifiedRuleDiff(*rule))
 	}
+	return nil
 }
 
 func (model *Model) executeConfirmedAction(action string) {
@@ -1601,16 +1644,6 @@ func (model *Model) executeConfirmedAction(action string) {
 				_ = model.agency.Reload()
 			}
 		}
-	case overwriteRuleAction:
-		selected := model.selectedAgent()
-		rule := model.selectedRule()
-		if selected != nil && rule != nil {
-			if agent.SyncRule(*selected, *rule, true) == nil {
-				_ = model.agency.Reload()
-			}
-		}
-	case "overwrite":
-		_, _ = model.agency.Skills.Copy(model.actionRow, model.actionTarget, true)
 	case "delete":
 		_, _ = model.agency.Skills.Delete(model.actionRow, model.actionTarget)
 	case "delete rule source":
@@ -1637,90 +1670,55 @@ func (model *Model) executeConfirmedAction(action string) {
 	model.clampSelections()
 }
 
-func (model *Model) openSelectedContent() {
+func (model *Model) openSelectedContent() tea.Cmd {
 	switch model.activeTab {
 	case agentTab:
 		selected := model.selectedAgent()
 		if selected == nil {
-			return
+			return nil
 		}
 		if !model.detailOpen {
-			model.openPager(selected.Rule.Path, selected.Name)
-			return
+			return model.openViewer(selected.Rule.Path)
 		}
 		if model.detailTab == rulesTab {
 			rule := model.selectedRule()
 			if rule == nil {
-				return
+				return nil
 			}
 			if rule.RuntimeContent != "" {
-				model.openSyntaxHighlightedPager(rule.RuntimeContent, rule.Heading+" · Agent")
-			} else {
-				model.openSyntaxHighlightedPager(rule.SourceContent, rule.Heading+" · Source")
+				return model.openContentViewer("rule.md", rule.RuntimeContent)
 			}
-			return
+			return model.openViewer(rule.SourcePath)
 		}
 		if model.detailTab == agentSkillsTab {
 			rows, err := model.agency.Skills.RowsForTarget(selected.Name)
 			if err != nil || model.agentSkillRow >= len(rows) {
-				return
+				return nil
 			}
 			row := rows[model.agentSkillRow]
-			path := row.TargetPaths[selected.Name]
-			if path == "" {
-				path = row.SourcePath
+			path := row.SourcePath
+			if status := row.Cells[1]; status == "synced" || status == "extra" || status == "overwrite" {
+				path = row.TargetPaths[selected.Name]
 			}
-			model.openSkillPager(path, row.DisplayName)
+			return model.openSkillViewer(path)
 		}
 	case ruleSourcesTab:
 		if rule := model.selectedSourceRule(); rule != nil {
-			model.openSyntaxHighlightedPager(rule.SourceContent, ruleDisplayName(*rule))
+			return model.openViewer(rule.SourcePath)
 		}
 	case skillsTab:
 		if row := model.selectedSourceSkill(); row != nil {
-			model.openSkillPager(row.SourcePath, row.DisplayName)
+			return model.openSkillViewer(row.SourcePath)
 		}
 	}
+	return nil
 }
 
-func (model *Model) openSkillPager(directory, title string) {
+func (model *Model) openSkillViewer(directory string) tea.Cmd {
 	if directory == "" {
-		return
+		return nil
 	}
-	model.openPager(filepath.Join(directory, "SKILL.md"), title)
-}
-
-func (model *Model) openPager(path, title string) {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	model.openContentPager(string(content), title)
-}
-
-func (model *Model) openContentPager(content, title string) {
-	model.pager = viewport.New(
-		viewport.WithWidth(max(1, model.width-2)),
-		viewport.WithHeight(max(1, model.height-pagerViewportChromeHeight)),
-	)
-	model.pager.SoftWrap = false
-	model.pager.SetContent(content)
-	model.pagerTitle = title
-	model.pagerOpen = true
-}
-
-func (model *Model) openSyntaxHighlightedPager(content, title string) {
-	var rendered bytes.Buffer
-	if err := quick.Highlight(
-		&rendered,
-		content,
-		markdownLexer,
-		syntaxHighlightFormatter,
-		syntaxHighlightTheme,
-	); err == nil {
-		content = strings.TrimSuffix(rendered.String(), "\n")
-	}
-	model.openContentPager(content, title)
+	return model.openViewer(filepath.Join(directory, "SKILL.md"))
 }
 
 func (model *Model) openSelectedRule() {
@@ -1732,19 +1730,19 @@ func (model *Model) openSelectedRule() {
 	model.actionTitle = rule.Heading + " · " + displayRuleStatus(*rule)
 	model.actionIndex = 0
 	if rule.Status == agent.Invalid {
-		model.actionChoices = []string{"view source", "cancel"}
+		model.actionChoices = []string{"View", "Cancel"}
 		return
 	}
 	switch rule.Registration {
 	case agent.Available:
-		model.actionChoices = []string{"copy", "view source", "cancel"}
+		model.actionChoices = []string{"Copy", "View", "Cancel"}
 	case agent.Custom:
-		model.actionChoices = []string{"view agent", "delete from agent", "cancel"}
+		model.actionChoices = []string{"View", "Delete", "Cancel"}
 	case agent.Registered:
 		if rule.Status == agent.Stale {
-			model.actionChoices = []string{"overwrite", "diff", "view source", "view agent", "delete from agent", "cancel"}
+			model.actionChoices = []string{"Overwrite", "Diff", "View", "Delete", "Cancel"}
 		} else {
-			model.actionChoices = []string{"view source", "view agent", "delete from agent", "cancel"}
+			model.actionChoices = []string{"View", "Delete", "Cancel"}
 		}
 	default:
 		model.actionOpen = false
@@ -1759,12 +1757,20 @@ func (model *Model) selectedRule() *agent.RuleSummary {
 	return &selected.Summaries[model.ruleRow]
 }
 
-func (model *Model) openSelectedAgentRule() {
+func (model *Model) openSelectedAgentRule() tea.Cmd {
 	rule := model.selectedRule()
 	if rule == nil || (rule.Registration != agent.Custom && rule.Registration != agent.Registered) {
-		return
+		return nil
 	}
-	model.openSyntaxHighlightedPager(rule.RuntimeContent, rule.Heading+" · "+displayRuleStatus(*rule))
+	return model.openContentViewer("rule.md", rule.RuntimeContent)
+}
+
+func (model *Model) openSelectedAgentInstructions() tea.Cmd {
+	selected := model.selectedAgent()
+	if selected == nil || selected.Rule.Path == "" {
+		return nil
+	}
+	return model.openViewer(selected.Rule.Path)
 }
 
 func renderUnifiedRuleDiff(rule agent.RuleSummary) string {
@@ -1774,46 +1780,21 @@ func renderUnifiedRuleDiff(rule agent.RuleSummary) string {
 	}
 	agentLines := strings.Split(rule.RuntimeContent, "\n")
 	homeLines := strings.Split(homeContent, "\n")
-	deleted := lipgloss.NewStyle().Foreground(lipgloss.Red)
-	inserted := lipgloss.NewStyle().Foreground(lipgloss.Green)
-	hunk := lipgloss.NewStyle().Foreground(lipgloss.Cyan)
-	lines := []string{
-		deleted.Render("--- Agent"),
-		inserted.Render("+++ Home"),
-		hunk.Render(fmt.Sprintf("@@ -1,%d +1,%d @@", len(agentLines), len(homeLines))),
-	}
-	for _, row := range BuildDiffRows(agentLines, homeLines) {
-		switch row.Kind {
-		case DiffDelete:
-			lines = append(lines, deleted.Render("-"+row.Left))
-		case DiffInsert:
-			lines = append(lines, inserted.Render("+"+row.Right))
-		case DiffChange:
-			lines = append(lines, deleted.Render("-"+row.Left), inserted.Render("+"+row.Right))
-		default:
-			lines = append(lines, " "+row.Left)
-		}
-	}
-	return strings.Join(lines, "\n")
+	return RenderUnifiedDiff("Agent", "Home", agentLines, homeLines)
 }
 
-func (model *Model) openSkillDiff(leftDirectory, rightDirectory, title string) {
+func (model *Model) openSkillDiff(leftDirectory, rightDirectory string) tea.Cmd {
 	left, err := readLines(filepath.Join(leftDirectory, "SKILL.md"))
 	if err != nil {
-		return
+		model.errorMessage = fmt.Errorf("read source Skill for diff: %w", err).Error()
+		return nil
 	}
 	right, err := readLines(filepath.Join(rightDirectory, "SKILL.md"))
 	if err != nil {
-		return
+		model.errorMessage = fmt.Errorf("read runtime Skill for diff: %w", err).Error()
+		return nil
 	}
-	model.pager = viewport.New(
-		viewport.WithWidth(max(1, model.width-2)),
-		viewport.WithHeight(max(1, model.height-pagerViewportChromeHeight)),
-	)
-	model.pager.SoftWrap = false
-	model.pager.SetContent(renderDiff(BuildDiffRows(left, right), model.width))
-	model.pagerTitle = title
-	model.pagerOpen = true
+	return model.openContentViewer("skill.diff", RenderUnifiedDiff("source/SKILL.md", "runtime/SKILL.md", left, right))
 }
 
 func readLines(path string) ([]string, error) {
@@ -1832,42 +1813,6 @@ func readLines(path string) ([]string, error) {
 		lines[index] = strings.TrimSuffix(lines[index], "\r")
 	}
 	return lines, nil
-}
-
-func renderDiff(rows []DiffRow, width int) string {
-	columnWidth := max(12, (width-5)/2)
-	header := fmt.Sprintf("%-*s │ %-*s", columnWidth, "--- source", columnWidth, "+++ runtime")
-	green := lipgloss.NewStyle().Foreground(lipgloss.Green)
-	red := lipgloss.NewStyle().Foreground(lipgloss.Red)
-	dim := lipgloss.NewStyle().Faint(true)
-	lines := make([]string, 0, len(rows)+1)
-	lines = append(lines, header)
-	for _, row := range rows {
-		left := diffCell(row.LeftNumber, row.Left, columnWidth)
-		right := diffCell(row.RightNumber, row.Right, columnWidth)
-		switch row.Kind {
-		case DiffDelete:
-			left = green.Render(left)
-			right = dim.Render(right)
-		case DiffInsert:
-			left = dim.Render(left)
-			right = red.Render(right)
-		case DiffChange:
-			left = green.Render(left)
-			right = red.Render(right)
-		}
-		lines = append(lines, left+" │ "+right)
-	}
-	return strings.Join(lines, "\n")
-}
-
-func diffCell(number int, content string, width int) string {
-	lineNumber := "    "
-	if number > 0 {
-		lineNumber = fmt.Sprintf("%4d", number)
-	}
-	cell := lineNumber + " " + content
-	return fmt.Sprintf("%-*s", width, cell)
 }
 
 func (model *Model) moveDown() {

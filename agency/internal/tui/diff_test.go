@@ -2,6 +2,7 @@ package tui_test
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/tui"
@@ -51,5 +52,27 @@ func TestBuildDiffRowsPreservesBlankLines(t *testing.T) {
 	}
 	if !reflect.DeepEqual(rows, want) {
 		t.Fatalf("BuildDiffRows() = %#v, want %#v", rows, want)
+	}
+}
+
+func TestRenderUnifiedDiffProducesDiffDocument(t *testing.T) {
+	diff := tui.RenderUnifiedDiff(
+		"Agent",
+		"Home",
+		[]string{"same", "old"},
+		[]string{"same", "new"},
+	)
+
+	for _, expected := range []string{
+		"--- Agent",
+		"+++ Home",
+		"@@ -1,2 +1,2 @@",
+		" same",
+		"-old",
+		"+new",
+	} {
+		if !strings.Contains(diff, expected) {
+			t.Fatalf("unified diff missing %q:\n%s", expected, diff)
+		}
 	}
 }

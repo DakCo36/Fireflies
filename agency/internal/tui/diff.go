@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/sergi/go-diff/diffmatchpatch"
@@ -87,6 +88,27 @@ func BuildDiffRows(left, right []string) []DiffRow {
 		index = end
 	}
 	return rows
+}
+
+func RenderUnifiedDiff(leftLabel, rightLabel string, left, right []string) string {
+	lines := []string{
+		"--- " + leftLabel,
+		"+++ " + rightLabel,
+		fmt.Sprintf("@@ -1,%d +1,%d @@", len(left), len(right)),
+	}
+	for _, row := range BuildDiffRows(left, right) {
+		switch row.Kind {
+		case DiffDelete:
+			lines = append(lines, "-"+row.Left)
+		case DiffInsert:
+			lines = append(lines, "+"+row.Right)
+		case DiffChange:
+			lines = append(lines, "-"+row.Left, "+"+row.Right)
+		default:
+			lines = append(lines, " "+row.Left)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func joinDiffLines(lines []string) string {
