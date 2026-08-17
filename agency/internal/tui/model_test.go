@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"gitlab.com/wonjaek36/fireflies/agency/internal/app"
@@ -29,10 +30,159 @@ func TestModelShowsConfiguredAgentsWithoutInstallationDetection(t *testing.T) {
 	}
 }
 
+func TestModelShowsAgentKeyHintsOutsideContentPanel(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	lines := strings.Split(ansi.Strip(model.View().Content), "\n")
+	if len(lines) != 30 {
+		t.Fatalf("view height = %d, want 30:\n%s", len(lines), model.View().Content)
+	}
+	footer := lines[len(lines)-1]
+	for _, value := range []string{"↑↓ Navigate", "Enter Open", "H/L Tabs", "R Refresh", "Q Quit"} {
+		if !strings.Contains(footer, value) {
+			t.Fatalf("Agent key hints missing %q:\n%s", value, model.View().Content)
+		}
+	}
+	if strings.ContainsAny(footer, "│┌┐└┘") {
+		t.Fatalf("key hints are inside a border: %q", footer)
+	}
+	if !strings.Contains(lines[len(lines)-2], "└") {
+		t.Fatalf("content panel does not end above key hints:\n%s", model.View().Content)
+	}
+}
+
+func TestModelMovesBetweenPrimaryTabsWithHL(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "ui-state.json")
+	model := tui.NewModel(testAgency(t), statePath)
+	model = update(model, tea.WindowSizeMsg{Width: 110, Height: 30})
+
+	model = update(model, key('l'))
+	assertPrimaryTabState(t, statePath, "rules")
+
+	model = update(model, key('h'))
+	assertPrimaryTabState(t, statePath, "agents")
+
+	model = update(model, key('h'))
+	assertPrimaryTabState(t, statePath, "skills")
+
+	model = update(model, key('l'))
+	assertPrimaryTabState(t, statePath, "agents")
+}
+
+func TestModelMovesBetweenAgentDetailTabsWithHL(t *testing.T) {
+	model := update(sizedModel(t, testAgency(t)), key(tea.KeyEnter))
+	rulesView := model.View().Content
+
+	model = update(model, key('l'))
+	if skillsView := model.View().Content; skillsView == rulesView {
+		t.Fatal("l did not move from Rules to Skills")
+	}
+
+	model = update(model, key('h'))
+	if view := model.View().Content; view != rulesView {
+		t.Fatalf("h did not move from Skills back to Rules:\n%s", view)
+	}
+}
+
+func TestModelDoesNotMoveTabsWithTabKey(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	primaryView := model.View().Content
+	model = update(model, key(tea.KeyTab))
+	if view := model.View().Content; view != primaryView {
+		t.Fatalf("Tab changed the primary tab:\n%s", view)
+	}
+
+	model = update(model, key(tea.KeyEnter))
+	detailView := model.View().Content
+	model = update(model, key(tea.KeyTab))
+	if view := model.View().Content; view != detailView {
+		t.Fatalf("Tab changed the Agent detail tab:\n%s", view)
+	}
+}
+
+func TestModelDropsWholeKeyHintsThatDoNotFit(t *testing.T) {
+	model := tui.NewModel(testAgency(t), "")
+	model = update(model, tea.WindowSizeMsg{Width: 32, Height: 24})
+	footer := lastViewLine(model)
+	if footer != "↑↓ Navigate    Enter Open" {
+		t.Fatalf("narrow key hints = %q", footer)
+	}
+	if lipgloss.Width(footer) > 32 {
+		t.Fatalf("narrow key hints width = %d, want <= 32", lipgloss.Width(footer))
+	}
+}
+
+func TestModelKeepsKeyHintsAtTerminalBottomAcrossPages(t *testing.T) {
+	pages := []struct {
+		name string
+		open func(*tui.Model) *tui.Model
+	}{
+		{name: "Agents", open: func(model *tui.Model) *tui.Model { return model }},
+		{name: "Rules", open: func(model *tui.Model) *tui.Model { return update(model, key('l')) }},
+		{name: "Skills", open: func(model *tui.Model) *tui.Model {
+			model = update(model, key('l'))
+			return update(model, key('l'))
+		}},
+		{name: "Agent Rules", open: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyEnter)) }},
+		{name: "Agent Skills", open: func(model *tui.Model) *tui.Model {
+			model = update(model, key(tea.KeyEnter))
+			return update(model, key('l'))
+		}},
+		{name: "Usage", open: func(model *tui.Model) *tui.Model {
+			model = update(model, key(tea.KeyEnter))
+			model = update(model, key('l'))
+			return update(model, key('l'))
+		}},
+	}
+	for _, page := range pages {
+		t.Run(page.name, func(t *testing.T) {
+			model := page.open(sizedModel(t, testAgency(t)))
+			lines := strings.Split(ansi.Strip(model.View().Content), "\n")
+			if len(lines) != 30 {
+				t.Fatalf("view height = %d, want 30:\n%s", len(lines), model.View().Content)
+			}
+			if strings.ContainsAny(lines[len(lines)-1], "│┌┐└┘") {
+				t.Fatalf("key hints are bordered: %q", lines[len(lines)-1])
+			}
+			if !strings.Contains(lines[len(lines)-2], "└") {
+				t.Fatalf("content panel does not end above key hints:\n%s", model.View().Content)
+			}
+		})
+	}
+}
+
+func TestModelChangesAgentDetailKeyHints(t *testing.T) {
+	model := update(sizedModel(t, testAgency(t)), key(tea.KeyEnter))
+	for _, value := range []string{"↑↓ Navigate", "Enter Actions", "V View", "H/L Tabs", "Esc Back", "R Refresh", "Q Quit"} {
+		if footer := lastViewLine(model); !strings.Contains(footer, value) {
+			t.Fatalf("Agent Rule key hints missing %q: %q", value, footer)
+		}
+	}
+
+	model = update(model, key('l'))
+	for _, value := range []string{"↑↓ Navigate", "Enter Actions", "V View", "H/L Tabs", "Esc Back", "R Refresh", "Q Quit"} {
+		if footer := lastViewLine(model); !strings.Contains(footer, value) {
+			t.Fatalf("Agent Skill key hints missing %q: %q", value, footer)
+		}
+	}
+
+	model = update(model, key('l'))
+	footer := lastViewLine(model)
+	for _, value := range []string{"H/L Tabs", "Esc Back", "R Refresh", "Q Quit"} {
+		if !strings.Contains(footer, value) {
+			t.Fatalf("Usage key hints missing %q: %q", value, footer)
+		}
+	}
+	for _, value := range []string{"Navigate", "Enter", "V View"} {
+		if strings.Contains(footer, value) {
+			t.Fatalf("Usage key hints contain unavailable action %q: %q", value, footer)
+		}
+	}
+}
+
 func TestModelShowsSkillSourceCatalogWithoutAgentState(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
 	view := model.View().Content
 	for _, value := range []string{"Skills — 1 sources", "personal:example", "Valid"} {
 		if !strings.Contains(view, value) {
@@ -46,10 +196,25 @@ func TestModelShowsSkillSourceCatalogWithoutAgentState(t *testing.T) {
 	}
 }
 
+func TestModelShowsSkillSourceKeyHints(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
+	footer := lastViewLine(model)
+	for _, value := range []string{"↑↓ Navigate", "Enter Actions", "V View", "N New", "H/L Tabs", "R Refresh", "Q Quit"} {
+		if !strings.Contains(footer, value) {
+			t.Fatalf("Skill source key hints missing %q: %q", value, footer)
+		}
+	}
+	if strings.Contains(footer, "Enter Open") {
+		t.Fatalf("Skill source key hints contain Agent action: %q", footer)
+	}
+}
+
 func TestModelOpensSkillSourceManagementActions(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
 	view := model.View().Content
 	for _, value := range []string{"edit source", "view source", "rename", "delete source"} {
@@ -59,11 +224,28 @@ func TestModelOpensSkillSourceManagementActions(t *testing.T) {
 	}
 }
 
+func TestModelShowsActionMenuKeyHintsOnlyInFooter(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
+	model = update(model, key(tea.KeyEnter))
+	footer := lastViewLine(model)
+	for _, value := range []string{"←→ Navigate", "Enter Select", "Esc/Q Close"} {
+		if !strings.Contains(footer, value) {
+			t.Fatalf("action menu key hints missing %q: %q", value, footer)
+		}
+	}
+	view := ansi.Strip(model.View().Content)
+	if strings.Contains(view, "h/l move") || strings.Contains(view, "Enter select") {
+		t.Fatalf("action menu duplicates key hints inside panel:\n%s", view)
+	}
+}
+
 func TestModelCreatesSkillSourceInConfiguredDirectory(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
 	model = update(model, key('n'))
 	for _, character := range "code-review" {
 		model = update(model, key(character))
@@ -78,21 +260,50 @@ func TestModelCreatesSkillSourceInConfiguredDirectory(t *testing.T) {
 	}
 }
 
+func TestModelShowsInputKeyHintsOnlyInFooter(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
+	model = update(model, key('n'))
+	footer := lastViewLine(model)
+	for _, value := range []string{"Enter Submit", "Esc Cancel"} {
+		if !strings.Contains(footer, value) {
+			t.Fatalf("input key hints missing %q: %q", value, footer)
+		}
+	}
+	if strings.Contains(ansi.Strip(model.View().Content), "Enter submit  Esc cancel") {
+		t.Fatalf("input duplicates key hints inside modal:\n%s", model.View().Content)
+	}
+}
+
 func TestModelViewsSelectedSkillSourceWithV(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
 	model = update(model, key('v'))
-	if view := model.View().Content; !strings.Contains(view, "description: Test skill") {
+	view := model.View().Content
+	if !strings.Contains(view, "description: Test skill") {
 		t.Fatalf("Skill source pager missing content:\n%s", view)
+	}
+	footer := lastViewLine(model)
+	for _, value := range []string{"↑↓ Scroll", "PgUp/PgDn Page", "Enter/Esc/Q Close"} {
+		if !strings.Contains(footer, value) {
+			t.Fatalf("pager key hints missing %q: %q", value, footer)
+		}
+	}
+	if strings.Contains(ansi.Strip(view), "j/k scroll") || strings.Contains(ansi.Strip(view), "q close") {
+		t.Fatalf("pager duplicates key hints inside panel:\n%s", view)
+	}
+	if lines := strings.Split(ansi.Strip(view), "\n"); len(lines) != 30 {
+		t.Fatalf("pager height = %d, want 30:\n%s", len(lines), view)
 	}
 }
 
 func TestModelRenamesSkillSourceBundle(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyRight))
@@ -115,8 +326,8 @@ func TestModelConfirmsAndDeletesSkillSourceBundle(t *testing.T) {
 	agency := testAgency(t)
 	path := filepath.Join(agency.Config.SkillSources[0].Path, "example")
 	model := sizedModel(t, agency)
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
 	for range 3 {
 		model = update(model, key(tea.KeyRight))
@@ -147,7 +358,7 @@ func TestModelShowsRuleSetsAboveRulesAndMovesFocusWithEnterAndEscape(t *testing.
 		t.Fatal(err)
 	}
 
-	model := update(sizedModel(t, loaded), key(tea.KeyTab))
+	model := update(sizedModel(t, loaded), key('l'))
 	view := model.View().Content
 	for _, value := range []string{"Rule Sets", "Name", "Path", "Rules", "Invalid", "workspace", "Rules — workspace", "Language", "language.md", "Valid", "Use before choosing response language"} {
 		if !strings.Contains(view, value) {
@@ -194,6 +405,32 @@ func TestModelShowsRuleSetsAboveRulesAndMovesFocusWithEnterAndEscape(t *testing.
 	_ = updated
 }
 
+func TestModelChangesRuleKeyHintsWithFocus(t *testing.T) {
+	model := update(sizedModel(t, testAgency(t)), key('l'))
+	footer := lastViewLine(model)
+	for _, value := range []string{"↑↓ Navigate", "Enter Rules", "H/L Tabs", "R Refresh", "Q Quit"} {
+		if !strings.Contains(footer, value) {
+			t.Fatalf("Rule Set key hints missing %q: %q", value, footer)
+		}
+	}
+	for _, value := range []string{"Enter Edit", "V View", "D Delete", "Esc Back"} {
+		if strings.Contains(footer, value) {
+			t.Fatalf("Rule Set key hints contain Rule action %q: %q", value, footer)
+		}
+	}
+
+	model = update(model, key(tea.KeyEnter))
+	footer = lastViewLine(model)
+	for _, value := range []string{"Enter Edit", "V View", "D Delete", "Esc Back"} {
+		if !strings.Contains(footer, value) {
+			t.Fatalf("Rule key hints missing %q: %q", value, footer)
+		}
+	}
+	if strings.Contains(footer, "Enter Rules") {
+		t.Fatalf("Rule key hints still contain Rule Set action: %q", footer)
+	}
+}
+
 func TestModelNavigatesRuleSourceCatalog(t *testing.T) {
 	agency := testAgency(t)
 	writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
@@ -201,7 +438,7 @@ func TestModelNavigatesRuleSourceCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := sizedModel(t, agency)
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyDown))
 	model = update(model, key('d'))
@@ -216,7 +453,7 @@ func TestModelNavigatesRuleSourceCatalog(t *testing.T) {
 
 func TestModelViewsSelectedRuleSourceWithV(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	model = update(model, key('v'))
 	if !strings.Contains(model.View().Content, "description: Use before choosing response language") {
 		t.Fatalf("Rule source pager missing content:\n%s", model.View().Content)
@@ -227,7 +464,7 @@ func TestModelLaunchesHelixEditorForRuleSource(t *testing.T) {
 	t.Setenv("VISUAL", "")
 	t.Setenv("EDITOR", "")
 	model := sizedModel(t, testAgency(t))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
 	updated, command := model.Update(key(tea.KeyEnter))
 	if command == nil {
@@ -239,7 +476,7 @@ func TestModelLaunchesHelixEditorForRuleSource(t *testing.T) {
 func TestModelDoesNotAllowCreatingRuleSources(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	model = update(model, key('n'))
 	if strings.Contains(model.View().Content, "Create Rule") {
 		t.Fatalf("Rules view opened create input:\n%s", model.View().Content)
@@ -253,7 +490,7 @@ func TestModelConfirmsAndDeletesRuleSource(t *testing.T) {
 	agency := testAgency(t)
 	path := filepath.Join(agency.Config.RuleSources[0].Path, "language.md")
 	model := sizedModel(t, agency)
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key('d'))
 	if !strings.Contains(model.View().Content, "Delete Rule source") {
@@ -295,7 +532,7 @@ func TestModelCopiesMissingSkillFromSelectedAgent(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	if view := model.View().Content; !strings.Contains(view, "personal:example") || !strings.Contains(view, "missing") {
 		t.Fatalf("Agent skill view missing source skill:\n%s", view)
 	}
@@ -322,7 +559,7 @@ func TestModelConfirmsProviderOverwrite(t *testing.T) {
 	}
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
 	if !strings.Contains(model.View().Content, "overwrite") {
 		t.Fatalf("overwrite action missing:\n%s", model.View().Content)
@@ -346,7 +583,7 @@ func TestModelShowsRuntimeOnlySkillAsExtra(t *testing.T) {
 	}
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	for _, value := range []string{"manual", "extra"} {
 		if !strings.Contains(model.View().Content, value) {
 			t.Fatalf("extra skill missing %q:\n%s", value, model.View().Content)
@@ -363,7 +600,7 @@ func TestModelBlocksInvalidSkillCopy(t *testing.T) {
 	}
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
 	view := model.View().Content
 	if !strings.Contains(view, "invalid skill") || strings.Contains(view, " copy ") {
@@ -380,7 +617,7 @@ func TestModelViewsDiffsAndDeletesSkill(t *testing.T) {
 	}
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
 	for range 3 {
 		model = update(model, key(tea.KeyRight))
@@ -472,17 +709,17 @@ func TestModelDiffsViewsAndDeletesManagedRule(t *testing.T) {
 
 func TestModelNavigationReloadAndCancel(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
 	for _, message := range []tea.KeyPressMsg{
 		key(tea.KeyDown), key(tea.KeyUp), key(tea.KeyRight), key(tea.KeyLeft), key('r'), key(tea.KeyEnter), key(tea.KeyEscape),
 	} {
 		model = update(model, message)
 	}
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEscape))
 	if !strings.Contains(model.View().Content, "Rule Path") {
 		t.Fatalf("navigation did not return to Agent view:\n%s", model.View().Content)
@@ -508,7 +745,7 @@ func TestModelRefreshesEveryPageWithR(t *testing.T) {
 		},
 		{
 			name:     "Rules",
-			openPage: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyTab)) },
+			openPage: func(model *tui.Model) *tui.Model { return update(model, key('l')) },
 			addSource: func(t *testing.T, agency *app.Agency) {
 				writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
 			},
@@ -519,20 +756,20 @@ func TestModelRefreshesEveryPageWithR(t *testing.T) {
 			name: "Usage",
 			openPage: func(model *tui.Model) *tui.Model {
 				model = update(model, key(tea.KeyEnter))
-				model = update(model, key(tea.KeyTab))
-				return update(model, key(tea.KeyTab))
+				model = update(model, key('l'))
+				return update(model, key('l'))
 			},
 			addSource: func(t *testing.T, agency *app.Agency) {
 				writeNamedRule(t, filepath.Join(agency.Config.RuleSources[0].Path, "testing.md"), "Testing")
 			},
-			showData: func(model *tui.Model) *tui.Model { return update(model, key(tea.KeyTab)) },
+			showData: func(model *tui.Model) *tui.Model { return update(model, key('l')) },
 			want:     "workspace::Testing",
 		},
 		{
 			name: "Skills",
 			openPage: func(model *tui.Model) *tui.Model {
-				model = update(model, key(tea.KeyTab))
-				return update(model, key(tea.KeyTab))
+				model = update(model, key('l'))
+				return update(model, key('l'))
 			},
 			addSource: func(t *testing.T, agency *app.Agency) {
 				writeSkill(t, filepath.Join(agency.Config.SkillSources[0].Path, "testing"), "testing", "source")
@@ -544,7 +781,7 @@ func TestModelRefreshesEveryPageWithR(t *testing.T) {
 			name: "Agent Skills",
 			openPage: func(model *tui.Model) *tui.Model {
 				model = update(model, key(tea.KeyEnter))
-				return update(model, key(tea.KeyTab))
+				return update(model, key('l'))
 			},
 			addSource: func(t *testing.T, agency *app.Agency) {
 				writeSkill(t, filepath.Join(agency.Config.SkillSources[0].Path, "testing"), "testing", "source")
@@ -582,6 +819,12 @@ func TestModelShowsRefreshFailure(t *testing.T) {
 	if !strings.Contains(view, "Error") || !strings.Contains(view, "no such file") {
 		t.Fatalf("refresh failure is not visible:\n%s", view)
 	}
+	if footer := lastViewLine(model); !strings.Contains(footer, "Any key Close") {
+		t.Fatalf("error key hints missing: %q", footer)
+	}
+	if strings.Contains(ansi.Strip(view), "Press any key to close") {
+		t.Fatalf("error duplicates key hints inside modal:\n%s", view)
+	}
 }
 
 func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
@@ -603,8 +846,8 @@ func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
 	agency.Usage = reader
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
-	updated, command := model.Update(key(tea.KeyTab))
+	model = update(model, key('l'))
+	updated, command := model.Update(key('l'))
 	model = updated.(*tui.Model)
 	if command == nil {
 		t.Fatal("entering Usage did not start a read")
@@ -622,6 +865,9 @@ func TestModelLoadsAndRendersUsageWithoutColor(t *testing.T) {
 		if !strings.Contains(view, value) {
 			t.Fatalf("Usage view missing %q:\n%s", value, view)
 		}
+	}
+	if count := strings.Count(ansi.Strip(view), "R Refresh"); count != 1 {
+		t.Fatalf("Usage R Refresh count = %d, want 1:\n%s", count, view)
 	}
 	if !strings.Contains(ansi.Strip(view), "wonjae.kim@bucketplace.net · Pro│\n│Codex · General") {
 		t.Fatalf("Usage account and quota header are not on separate lines:\n%s", view)
@@ -679,19 +925,23 @@ func TestModelKeepsUsageHeaderAndFooterSpacingWithoutAccount(t *testing.T) {
 	}}
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
-	updated, command := model.Update(key(tea.KeyTab))
+	model = update(model, key('l'))
+	updated, command := model.Update(key('l'))
 	model = updated.(*tui.Model)
 	model = update(model, command())
 
 	lines := strings.Split(ansi.Strip(model.View().Content), "\n")
 	titleLine := lineContaining(lines, "Claude · All Models")
-	footerLine := lineContaining(lines, "R Refresh · Auto refresh 1m")
+	statusLine := lineContaining(lines, "Synced just now · Auto refresh 1m")
+	footerLine := lineContaining(lines, "R Refresh")
 	if titleLine < 2 {
 		t.Fatalf("Usage title line = %d, want account row reserved:\n%s", titleLine, model.View().Content)
 	}
-	if footerLine != len(lines)-2 {
-		t.Fatalf("Usage footer line = %d, want %d:\n%s", footerLine, len(lines)-2, model.View().Content)
+	if statusLine != len(lines)-3 {
+		t.Fatalf("Usage status line = %d, want %d:\n%s", statusLine, len(lines)-3, model.View().Content)
+	}
+	if footerLine != len(lines)-1 {
+		t.Fatalf("Usage key hints line = %d, want %d:\n%s", footerLine, len(lines)-1, model.View().Content)
 	}
 }
 
@@ -710,8 +960,8 @@ func TestModelRendersFractionalRemainingPercentage(t *testing.T) {
 	}}
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
-	updated, command := model.Update(key(tea.KeyTab))
+	model = update(model, key('l'))
+	updated, command := model.Update(key('l'))
 	model = updated.(*tui.Model)
 	model = update(model, command())
 
@@ -723,8 +973,11 @@ func TestModelRendersFractionalRemainingPercentage(t *testing.T) {
 		t.Fatalf("Usage contains unintended detailed layout:\n%s", view)
 	}
 	lines := strings.Split(view, "\n")
-	if footerLine := lineContaining(lines, "R Refresh · Auto refresh 1m"); footerLine != len(lines)-2 {
-		t.Fatalf("Usage footer line = %d, want %d:\n%s", footerLine, len(lines)-2, view)
+	if statusLine := lineContaining(lines, "Auto refresh 1m"); statusLine != len(lines)-3 {
+		t.Fatalf("Usage status line = %d, want %d:\n%s", statusLine, len(lines)-3, view)
+	}
+	if footerLine := lineContaining(lines, "R Refresh"); footerLine != len(lines)-1 {
+		t.Fatalf("Usage key hints line = %d, want %d:\n%s", footerLine, len(lines)-1, view)
 	}
 }
 
@@ -753,8 +1006,8 @@ func TestModelShowsUnsupportedUsageWithoutFailing(t *testing.T) {
 	agency.Usage = &stubUsageReader{err: fmt.Errorf("%w: no supported quota source", usage.ErrUnavailable)}
 	model := sizedModel(t, agency)
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyTab))
-	updated, command := model.Update(key(tea.KeyTab))
+	model = update(model, key('l'))
+	updated, command := model.Update(key('l'))
 	model = updated.(*tui.Model)
 	if command == nil {
 		t.Fatal("entering Usage did not start a read")
@@ -769,8 +1022,8 @@ func TestModelShowsUnsupportedUsageWithoutFailing(t *testing.T) {
 func TestModelPersistsAndRestoresPrimaryTab(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "agency", "ui-state.json")
 	model := tui.NewModel(testAgency(t), statePath)
-	model = update(model, key(tea.KeyTab))
-	model = update(model, key(tea.KeyTab))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
 	content, err := os.ReadFile(statePath)
 	if err != nil || !strings.Contains(string(content), `"primary_tab": "skills"`) {
 		t.Fatalf("state = %q, error = %v", content, err)
@@ -784,8 +1037,14 @@ func TestModelPersistsAndRestoresPrimaryTab(t *testing.T) {
 func TestModelConfirmsQuitAndCtrlCQuitsImmediately(t *testing.T) {
 	model := tui.NewModel(testAgency(t), "")
 	model = update(model, key('q'))
-	if !strings.Contains(model.View().Content, "Press y to confirm") {
-		t.Fatalf("quit confirmation missing:\n%s", model.View().Content)
+	footer := lastViewLine(model)
+	for _, value := range []string{"Y Confirm", "Any other key Cancel"} {
+		if !strings.Contains(footer, value) {
+			t.Fatalf("quit confirmation key hints missing %q: %q", value, footer)
+		}
+	}
+	if strings.Contains(ansi.Strip(model.View().Content), "Press y to confirm") {
+		t.Fatalf("quit confirmation duplicates key hints inside modal:\n%s", model.View().Content)
 	}
 	_, command := model.Update(key('y'))
 	if command == nil {
@@ -801,6 +1060,23 @@ func sizedModel(t *testing.T, agency *app.Agency) *tui.Model {
 	t.Helper()
 	model := tui.NewModel(agency, "")
 	return update(model, tea.WindowSizeMsg{Width: 110, Height: 30})
+}
+
+func lastViewLine(model *tui.Model) string {
+	lines := strings.Split(ansi.Strip(model.View().Content), "\n")
+	return lines[len(lines)-1]
+}
+
+func assertPrimaryTabState(t *testing.T, statePath, tab string) {
+	t.Helper()
+	content, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"primary_tab": "` + tab + `"`
+	if !strings.Contains(string(content), want) {
+		t.Fatalf("state = %q, want %q", content, want)
+	}
 }
 
 func update(model *tui.Model, message tea.Msg) *tui.Model {
