@@ -44,6 +44,7 @@ type TableRow struct {
 	DisplayName     string
 	SourceName      string
 	SourcePath      string
+	RelativePath    string
 	TargetPaths     map[string]string
 	Cells           []string
 	Origin          string

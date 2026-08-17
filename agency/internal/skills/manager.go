@@ -65,6 +65,7 @@ func (manager *Manager) SourceRows() []TableRow {
 				DisplayName:     displayName,
 				SourceName:      source.Name,
 				SourcePath:      skill.Path,
+				RelativePath:    filepath.ToSlash(skill.Folder),
 				Cells:           []string{displayName, status},
 				Origin:          "source",
 				ValidationError: skill.ValidationError,
