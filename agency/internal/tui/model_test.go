@@ -196,6 +196,106 @@ func TestModelShowsSkillSourceCatalogWithoutAgentState(t *testing.T) {
 	}
 }
 
+func TestModelShowsNestedSkillRelativePathInSourceCatalog(t *testing.T) {
+	agency := testAgency(t)
+	writeSkill(
+		t,
+		filepath.Join(agency.Config.SkillSources[0].Path, "skills", "engineering", "ask-matt"),
+		"ask-matt",
+		"source",
+	)
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	model := sizedModel(t, agency)
+	model = update(model, key('l'))
+	model = update(model, key('l'))
+	view := ansi.Strip(model.View().Content)
+	for _, value := range []string{"Skill", "Relative Path", "Status", "personal:ask-matt", "skills/engineering/ask-matt", "Valid"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("Skills view missing %q:\n%s", value, view)
+		}
+	}
+}
+
+func TestModelShowsNestedSkillBySourceAndNameInAgentDetail(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "mattpocock")
+	writeSkill(t, filepath.Join(source, "skills", "engineering", "ask-matt"), "ask-matt", "source")
+	agency, err := app.Load(config.Config{
+		SkillSources: []config.NamedPath{{Name: "mattpocock", Path: source}},
+		Agents: []config.Agent{{
+			ID:        "codex",
+			Name:      "Codex",
+			SkillPath: filepath.Join(root, "runtime", "skills"),
+			RulePath:  filepath.Join(root, "runtime", "AGENTS.md"),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('l'))
+	view := ansi.Strip(model.View().Content)
+	if !strings.Contains(view, "mattpocock:ask-matt") {
+		t.Fatalf("Agent Skills view missing source-qualified name:\n%s", view)
+	}
+	for _, value := range []string{"Relative Path", "skills/engineering/ask-matt"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("Agent Skills view contains source catalog value %q:\n%s", value, view)
+		}
+	}
+}
+
+func TestModelScrollsSkillViewportOnlyAtVisibleEdge(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "skills")
+	for index := range 35 {
+		name := fmt.Sprintf("skill-%02d", index)
+		writeSkill(t, filepath.Join(source, name), name, "source")
+	}
+	agency, err := app.Load(config.Config{
+		SkillSources: []config.NamedPath{{Name: "personal", Path: source}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := tui.NewModel(agency, "")
+	model = update(model, tea.WindowSizeMsg{Width: 80, Height: 24})
+	model = update(model, key('l'))
+	model = update(model, key('l'))
+	for range 17 {
+		model = update(model, key('j'))
+	}
+	bottomView := ansi.Strip(model.View().Content)
+	for _, value := range []string{"personal:skill-00", "personal:skill-17"} {
+		if !strings.Contains(bottomView, value) {
+			t.Fatalf("Skill viewport moved before the cursor reached its edge; missing %q:\n%s", value, bottomView)
+		}
+	}
+
+	model = update(model, key('j'))
+	scrolledView := ansi.Strip(model.View().Content)
+	if strings.Contains(scrolledView, "personal:skill-00") {
+		t.Fatalf("Skill viewport did not scroll after moving beyond its edge:\n%s", scrolledView)
+	}
+	for _, value := range []string{"personal:skill-01", "personal:skill-18"} {
+		if !strings.Contains(scrolledView, value) {
+			t.Fatalf("scrolled Skill viewport is missing %q:\n%s", value, scrolledView)
+		}
+	}
+
+	model = update(model, key('k'))
+	upView := ansi.Strip(model.View().Content)
+	if strings.Contains(upView, "personal:skill-00") || !strings.Contains(upView, "personal:skill-17") {
+		t.Fatalf("Skill viewport jumped while moving within the visible window:\n%s", upView)
+	}
+}
+
 func TestModelShowsSkillSourceKeyHints(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	model = update(model, key('l'))

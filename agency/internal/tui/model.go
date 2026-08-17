@@ -47,7 +47,15 @@ const (
 	ruleListStatusWidth         = len("Invalid")
 	ruleListDescriptionMinWidth = 20
 	ruleListTableOverhead       = 12
+	skillColumnTitle            = "Skill"
+	skillPathColumnTitle        = "Relative Path"
+	skillColumnMinimumWidth     = len(skillColumnTitle)
+	skillPathMinimumWidth       = len(skillPathColumnTitle)
+	skillColumnWidthPercent     = 35
+	skillSourceTableOverhead    = 8
 	skillStatusColumnWidth      = 10
+	tableBorderHeight           = 2
+	tableHeaderHeight           = 1
 	deleteRuleAction            = "delete rule"
 	overwriteRuleAction         = "overwrite rule"
 	markdownLexer               = "markdown"
@@ -115,6 +123,17 @@ type keyHint struct {
 	label string
 }
 
+type tableID string
+
+const (
+	agentTableID       tableID = "agents"
+	ruleSetTableID     tableID = "rule-sets"
+	sourceRuleTableID  tableID = "source-rules"
+	agentRuleTableID   tableID = "agent-rules"
+	agentSkillTableID  tableID = "agent-skills"
+	skillSourceTableID tableID = "skill-sources"
+)
+
 type Model struct {
 	agency          *app.Agency
 	statePath       string
@@ -154,16 +173,18 @@ type Model struct {
 	usageAgentID    string
 	usageLoading    bool
 	usageGeneration int
+	tableStarts     map[tableID]int
 	width           int
 	height          int
 }
 
 func NewModel(agency *app.Agency, statePath string) *Model {
 	model := &Model{
-		agency:    agency,
-		statePath: statePath,
-		width:     defaultWidth,
-		height:    defaultHeight,
+		agency:      agency,
+		statePath:   statePath,
+		tableStarts: make(map[tableID]int),
+		width:       defaultWidth,
+		height:      defaultHeight,
 	}
 	model.restoreState()
 	return model
@@ -652,7 +673,7 @@ func (model *Model) renderAgent() string {
 			status,
 		})
 	}
-	return renderTable("", columns, rows, model.agentRow, model.width, model.height-2)
+	return model.renderTable(agentTableID, "", columns, rows, model.agentRow, model.width, model.height-2)
 }
 
 func (model *Model) renderRuleSources() string {
@@ -673,7 +694,8 @@ func (model *Model) renderRuleSources() string {
 		})
 	}
 	setHeight := min(max(6, len(setRows)+4), max(6, model.height/3))
-	sets := renderTableWithFocus(
+	sets := model.renderTableWithFocus(
+		ruleSetTableID,
 		"Rule Sets",
 		setColumns,
 		setRows,
@@ -724,7 +746,8 @@ func (model *Model) renderRuleSources() string {
 		title += " — " + selectedSet.Name
 	}
 	ruleHeight := max(6, model.height-2-lipgloss.Height(sets)-1)
-	return sets + "\n" + renderTableWithFocus(
+	return sets + "\n" + model.renderTableWithFocus(
+		sourceRuleTableID,
 		title,
 		ruleColumns,
 		ruleRows,
@@ -824,7 +847,7 @@ func (model *Model) renderAgentDetail() string {
 			status,
 		})
 	}
-	return renderTable("", columns, rows, model.ruleRow, model.width, model.height-2)
+	return model.renderTable(agentRuleTableID, "", columns, rows, model.ruleRow, model.width, model.height-2)
 }
 
 func (model *Model) loadUsage() tea.Cmd {
@@ -1050,7 +1073,7 @@ func (model *Model) renderAgentSkills(targetName string) string {
 		}
 		rows = append(rows, table.Row{name, status})
 	}
-	return renderTable("", columns, rows, model.agentSkillRow, model.width, model.height-2)
+	return model.renderTable(agentSkillTableID, "", columns, rows, model.agentSkillRow, model.width, model.height-2)
 }
 
 func displayRuleStatus(rule agent.RuleSummary) string {
@@ -1088,30 +1111,39 @@ func ruleDisplayName(rule agent.RuleSummary) string {
 }
 
 func (model *Model) renderSkillSources() string {
+	availableWidth := max(
+		skillColumnMinimumWidth+skillPathMinimumWidth,
+		model.width-skillStatusColumnWidth-skillSourceTableOverhead,
+	)
+	skillWidth := max(skillColumnMinimumWidth, availableWidth*skillColumnWidthPercent/percentageTotal)
+	pathWidth := availableWidth - skillWidth
 	columns := []table.Column{
-		{Title: "Skill", Width: max(10, model.width-skillStatusColumnWidth-ruleTableOverhead)},
+		{Title: skillColumnTitle, Width: skillWidth},
+		{Title: skillPathColumnTitle, Width: pathWidth},
 		{Title: "Status", Width: skillStatusColumnWidth},
 	}
 	sourceRows := model.agency.Skills.SourceRows()
 	rows := make([]table.Row, 0, len(sourceRows))
 	for _, row := range sourceRows {
 		name := row.DisplayName
+		relativePath := row.RelativePath
 		status := row.Cells[1]
 		if row.ValidationError != "" {
 			name = invalidTextStyle.Render(name)
+			relativePath = invalidTextStyle.Render(relativePath)
 			status = invalidTextStyle.Render(status)
 		}
-		rows = append(rows, table.Row{name, status})
+		rows = append(rows, table.Row{name, relativePath, status})
 	}
 	title := fmt.Sprintf("Skills — %d sources", len(model.agency.Config.SkillSources))
-	return renderTable(title, columns, rows, model.skillRow, model.width, model.height-3)
+	return model.renderTable(skillSourceTableID, title, columns, rows, model.skillRow, model.width, model.height-3)
 }
 
-func renderTable(title string, columns []table.Column, rows []table.Row, selected, width, height int) string {
-	return renderTableWithFocus(title, columns, rows, selected, width, height, true)
+func (model *Model) renderTable(id tableID, title string, columns []table.Column, rows []table.Row, selected, width, height int) string {
+	return model.renderTableWithFocus(id, title, columns, rows, selected, width, height, true)
 }
 
-func renderTableWithFocus(title string, columns []table.Column, rows []table.Row, selected, width, height int, focused bool) string {
+func (model *Model) renderTableWithFocus(id tableID, title string, columns []table.Column, rows []table.Row, selected, width, height int, focused bool) string {
 	styles := table.DefaultStyles()
 	styles.Header = styles.Header.Foreground(lipgloss.Cyan).Bold(true)
 	if focused {
@@ -1119,16 +1151,37 @@ func renderTableWithFocus(title string, columns []table.Column, rows []table.Row
 	} else {
 		styles.Selected = lipgloss.NewStyle()
 	}
-	model := table.New(
+	tableHeight := max(2, height-tableBorderHeight)
+	rows, selected, model.tableStarts[id] = windowTableRows(
+		rows,
+		selected,
+		max(1, tableHeight-tableHeaderHeight),
+		model.tableStarts[id],
+	)
+	tableModel := table.New(
 		table.WithColumns(columns),
 		table.WithRows(rows),
 		table.WithWidth(max(1, width-2)),
-		table.WithHeight(max(2, height-2)),
+		table.WithHeight(tableHeight),
 		table.WithFocused(focused),
 		table.WithStyles(styles),
 	)
-	model.SetCursor(selected)
-	return bordered(title, model.View(), width)
+	tableModel.SetCursor(selected)
+	return bordered(title, tableModel.View(), width)
+}
+
+func windowTableRows(rows []table.Row, selected, visibleCount, start int) ([]table.Row, int, int) {
+	if len(rows) <= visibleCount {
+		return rows, selected, 0
+	}
+	selected = min(max(selected, 0), len(rows)-1)
+	start = min(max(start, 0), len(rows)-visibleCount)
+	if selected < start {
+		start = selected
+	} else if selected >= start+visibleCount {
+		start = selected - visibleCount + 1
+	}
+	return rows[start : start+visibleCount], selected - start, start
 }
 
 func bordered(title, content string, width int) string {
