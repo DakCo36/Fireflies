@@ -184,7 +184,7 @@ func TestModelShowsSkillSourceCatalogWithoutAgentState(t *testing.T) {
 	model = update(model, key('l'))
 	model = update(model, key('l'))
 	view := model.View().Content
-	for _, value := range []string{"Skills — 1 sources", "personal:example", "Valid"} {
+	for _, value := range []string{"Skill Sets", "Skills — personal", "personal:example", "Valid"} {
 		if !strings.Contains(view, value) {
 			t.Fatalf("Skills view missing %q:\n%s", value, view)
 		}
@@ -193,6 +193,74 @@ func TestModelShowsSkillSourceCatalogWithoutAgentState(t *testing.T) {
 		if strings.Contains(view, value) {
 			t.Fatalf("Skill source view contains Agent state %q:\n%s", value, view)
 		}
+	}
+}
+
+func TestModelSeparatesSkillSetsFromSelectedSkills(t *testing.T) {
+	root := t.TempDir()
+	personal := filepath.Join(root, "personal")
+	mattpocock := filepath.Join(root, "mattpocock")
+	writeSkill(t, filepath.Join(personal, "personal-git"), "personal-git", "personal")
+	writeSkill(t, filepath.Join(mattpocock, "skills", "engineering", "ask-matt"), "ask-matt", "mattpocock")
+	agency, err := app.Load(config.Config{
+		SkillSources: []config.NamedPath{
+			{Name: "personal", Path: personal},
+			{Name: "mattpocock", Path: mattpocock},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := sizedModel(t, agency)
+	model = update(model, key('l'))
+	model = update(model, key('l'))
+	personalView := ansi.Strip(model.View().Content)
+	for _, value := range []string{"Skill Sets", "personal", "mattpocock", "Skills — personal", "personal:personal-git"} {
+		if !strings.Contains(personalView, value) {
+			t.Fatalf("Skills view missing %q:\n%s", value, personalView)
+		}
+	}
+	if strings.Contains(personalView, "mattpocock:ask-matt") {
+		t.Fatalf("Skills view includes an unselected set:\n%s", personalView)
+	}
+
+	model = update(model, key('j'))
+	mattpocockView := ansi.Strip(model.View().Content)
+	for _, value := range []string{"Skills — mattpocock", "mattpocock:ask-matt"} {
+		if !strings.Contains(mattpocockView, value) {
+			t.Fatalf("selected mattpocock set missing %q:\n%s", value, mattpocockView)
+		}
+	}
+	if strings.Contains(mattpocockView, "personal:personal-git") {
+		t.Fatalf("Skills view kept the previously selected set:\n%s", mattpocockView)
+	}
+}
+
+func TestModelMovesFocusBetweenSkillSetsAndSkills(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key('l'))
+	model = update(model, key('l'))
+
+	setFooter := lastViewLine(model)
+	if !strings.Contains(setFooter, "Enter Skills") || strings.Contains(setFooter, "V View") {
+		t.Fatalf("Skill Set key hints = %q", setFooter)
+	}
+
+	model = update(model, key(tea.KeyEnter))
+	skillFooter := lastViewLine(model)
+	for _, value := range []string{"Enter Actions", "V View", "Esc Back"} {
+		if !strings.Contains(skillFooter, value) {
+			t.Fatalf("Skills key hints missing %q: %q", value, skillFooter)
+		}
+	}
+	if strings.Contains(model.View().Content, "edit source") {
+		t.Fatalf("Enter opened actions before moving focus:\n%s", model.View().Content)
+	}
+
+	model = update(model, key(tea.KeyEscape))
+	if footer := lastViewLine(model); !strings.Contains(footer, "Enter Skills") {
+		t.Fatalf("Esc did not return focus to Skill Sets: %q", footer)
 	}
 }
 
@@ -268,11 +336,12 @@ func TestModelScrollsSkillViewportOnlyAtVisibleEdge(t *testing.T) {
 	model = update(model, tea.WindowSizeMsg{Width: 80, Height: 24})
 	model = update(model, key('l'))
 	model = update(model, key('l'))
-	for range 17 {
+	model = update(model, key(tea.KeyEnter))
+	for range 10 {
 		model = update(model, key('j'))
 	}
 	bottomView := ansi.Strip(model.View().Content)
-	for _, value := range []string{"personal:skill-00", "personal:skill-17"} {
+	for _, value := range []string{"personal:skill-00", "personal:skill-10"} {
 		if !strings.Contains(bottomView, value) {
 			t.Fatalf("Skill viewport moved before the cursor reached its edge; missing %q:\n%s", value, bottomView)
 		}
@@ -283,7 +352,7 @@ func TestModelScrollsSkillViewportOnlyAtVisibleEdge(t *testing.T) {
 	if strings.Contains(scrolledView, "personal:skill-00") {
 		t.Fatalf("Skill viewport did not scroll after moving beyond its edge:\n%s", scrolledView)
 	}
-	for _, value := range []string{"personal:skill-01", "personal:skill-18"} {
+	for _, value := range []string{"personal:skill-01", "personal:skill-11"} {
 		if !strings.Contains(scrolledView, value) {
 			t.Fatalf("scrolled Skill viewport is missing %q:\n%s", value, scrolledView)
 		}
@@ -291,7 +360,7 @@ func TestModelScrollsSkillViewportOnlyAtVisibleEdge(t *testing.T) {
 
 	model = update(model, key('k'))
 	upView := ansi.Strip(model.View().Content)
-	if strings.Contains(upView, "personal:skill-00") || !strings.Contains(upView, "personal:skill-17") {
+	if strings.Contains(upView, "personal:skill-00") || !strings.Contains(upView, "personal:skill-10") {
 		t.Fatalf("Skill viewport jumped while moving within the visible window:\n%s", upView)
 	}
 }
@@ -300,6 +369,7 @@ func TestModelShowsSkillSourceKeyHints(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	model = update(model, key('l'))
 	model = update(model, key('l'))
+	model = update(model, key(tea.KeyEnter))
 	footer := lastViewLine(model)
 	for _, value := range []string{"↑↓ Navigate", "Enter Actions", "V View", "N New", "H/L Tabs", "R Refresh", "Q Quit"} {
 		if !strings.Contains(footer, value) {
@@ -316,6 +386,7 @@ func TestModelOpensSkillSourceManagementActions(t *testing.T) {
 	model = update(model, key('l'))
 	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
 	view := model.View().Content
 	for _, value := range []string{"edit source", "view source", "rename", "delete source"} {
 		if !strings.Contains(view, value) {
@@ -328,6 +399,7 @@ func TestModelShowsActionMenuKeyHintsOnlyInFooter(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	model = update(model, key('l'))
 	model = update(model, key('l'))
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyEnter))
 	footer := lastViewLine(model)
 	for _, value := range []string{"←→ Navigate", "Enter Select", "Esc/Q Close"} {
@@ -360,6 +432,41 @@ func TestModelCreatesSkillSourceInConfiguredDirectory(t *testing.T) {
 	}
 }
 
+func TestModelCreatesSkillInSelectedSkillSet(t *testing.T) {
+	root := t.TempDir()
+	personal := filepath.Join(root, "personal")
+	company := filepath.Join(root, "company")
+	for _, path := range []string{personal, company} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agency, err := app.Load(config.Config{SkillSources: []config.NamedPath{
+		{Name: "personal", Path: personal},
+		{Name: "company", Path: company},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := sizedModel(t, agency)
+	model = update(model, key('l'))
+	model = update(model, key('l'))
+	model = update(model, key('j'))
+	model = update(model, key('n'))
+	for _, character := range "code-review" {
+		model = update(model, key(character))
+	}
+	model = update(model, key(tea.KeyEnter))
+
+	if _, err := os.Stat(filepath.Join(company, "code-review", "SKILL.md")); err != nil {
+		t.Fatalf("selected Skill Set did not receive new Skill: %v\n%s", err, model.View().Content)
+	}
+	if _, err := os.Stat(filepath.Join(personal, "code-review", "SKILL.md")); !os.IsNotExist(err) {
+		t.Fatalf("unselected Skill Set received new Skill: %v", err)
+	}
+}
+
 func TestModelShowsInputKeyHintsOnlyInFooter(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	model = update(model, key('l'))
@@ -380,6 +487,7 @@ func TestModelViewsSelectedSkillSourceWithV(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	model = update(model, key('l'))
 	model = update(model, key('l'))
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key('v'))
 	view := model.View().Content
 	if !strings.Contains(view, "description: Test skill") {
@@ -405,6 +513,7 @@ func TestModelRenamesSkillSourceBundle(t *testing.T) {
 	model = update(model, key('l'))
 	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyRight))
 	model = update(model, key(tea.KeyEnter))
@@ -428,6 +537,7 @@ func TestModelConfirmsAndDeletesSkillSourceBundle(t *testing.T) {
 	model := sizedModel(t, agency)
 	model = update(model, key('l'))
 	model = update(model, key('l'))
+	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyEnter))
 	for range 3 {
 		model = update(model, key(tea.KeyRight))
