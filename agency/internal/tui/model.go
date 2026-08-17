@@ -340,7 +340,9 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				return model, model.loadUsage()
 			}
 		case "v":
-			if model.activeTab != skillsTab || model.skillFocus == skillListFocus {
+			if model.activeTab == agentTab && model.detailOpen && model.detailTab == rulesTab {
+				model.openSelectedAgentInstructions()
+			} else if model.activeTab != skillsTab || model.skillFocus == skillListFocus {
 				model.openSelectedContent()
 			}
 		case "n":
@@ -535,15 +537,23 @@ func (model *Model) keyHints() []keyHint {
 				{key: "Q", label: "Quit"},
 			}
 		}
-		return []keyHint{
+		hints := []keyHint{
 			{key: "↑↓", label: "Navigate"},
 			{key: "Enter", label: "Actions"},
-			{key: "V", label: "View"},
-			{key: "H/L", label: "Tabs"},
-			{key: "Esc", label: "Back"},
-			{key: "R", label: "Refresh"},
-			{key: "Q", label: "Quit"},
 		}
+		if model.detailTab == rulesTab {
+			if filename := model.selectedAgentInstructionFilename(); filename != "" {
+				hints = append(hints, keyHint{key: "V", label: "Show " + filename})
+			}
+		} else {
+			hints = append(hints, keyHint{key: "V", label: "View"})
+		}
+		return append(hints,
+			keyHint{key: "H/L", label: "Tabs"},
+			keyHint{key: "Esc", label: "Back"},
+			keyHint{key: "R", label: "Refresh"},
+			keyHint{key: "Q", label: "Quit"},
+		)
 	}
 	if model.activeTab == skillsTab {
 		if model.skillFocus == skillListFocus {
@@ -1309,6 +1319,14 @@ func (model *Model) selectedAgentExists() bool {
 	return model.agentRow >= 0 && model.agentRow < len(model.agency.Agents.Items)
 }
 
+func (model *Model) selectedAgentInstructionFilename() string {
+	selected := model.selectedAgent()
+	if selected == nil || selected.Rule.Path == "" {
+		return ""
+	}
+	return filepath.Base(selected.Rule.Path)
+}
+
 func (model *Model) selectedAgentID() string {
 	if model.agentRow < 0 || model.agentRow >= len(model.agency.Config.Agents) {
 		return ""
@@ -1568,25 +1586,27 @@ func (model *Model) executeRuleAction(choice string) {
 		return
 	}
 	switch choice {
-	case "copy":
+	case "Copy":
 		if agent.SyncRule(*selected, *rule, false) == nil {
 			_ = model.agency.Reload()
 			model.clampSelections()
 		}
-	case "overwrite":
+	case "Overwrite":
 		model.confirmAction = overwriteRuleAction
 		model.confirmMessage = "Overwrite " + rule.Heading + " in Agent?"
-	case "delete from agent":
+	case "Delete":
 		if rule.Registration != agent.Registered && rule.Registration != agent.Custom {
 			return
 		}
 		model.confirmAction = deleteRuleAction
 		model.confirmMessage = "Delete " + rule.Heading + " from Agent?"
-	case "view source":
-		model.openSyntaxHighlightedPager(rule.SourceContent, rule.Heading+" · Home")
-	case "view agent":
-		model.openSelectedAgentRule()
-	case "diff":
+	case "View":
+		if rule.SourcePath == "" {
+			model.openSelectedAgentRule()
+		} else {
+			model.openSyntaxHighlightedPager(rule.SourceContent, rule.Heading+" · Home")
+		}
+	case "Diff":
 		model.openContentPager(renderUnifiedRuleDiff(*rule), rule.Heading+" · "+displayRuleStatus(*rule))
 	}
 }
@@ -1732,19 +1752,19 @@ func (model *Model) openSelectedRule() {
 	model.actionTitle = rule.Heading + " · " + displayRuleStatus(*rule)
 	model.actionIndex = 0
 	if rule.Status == agent.Invalid {
-		model.actionChoices = []string{"view source", "cancel"}
+		model.actionChoices = []string{"View", "Cancel"}
 		return
 	}
 	switch rule.Registration {
 	case agent.Available:
-		model.actionChoices = []string{"copy", "view source", "cancel"}
+		model.actionChoices = []string{"Copy", "View", "Cancel"}
 	case agent.Custom:
-		model.actionChoices = []string{"view agent", "delete from agent", "cancel"}
+		model.actionChoices = []string{"View", "Delete", "Cancel"}
 	case agent.Registered:
 		if rule.Status == agent.Stale {
-			model.actionChoices = []string{"overwrite", "diff", "view source", "view agent", "delete from agent", "cancel"}
+			model.actionChoices = []string{"Overwrite", "Diff", "View", "Delete", "Cancel"}
 		} else {
-			model.actionChoices = []string{"view source", "view agent", "delete from agent", "cancel"}
+			model.actionChoices = []string{"View", "Delete", "Cancel"}
 		}
 	default:
 		model.actionOpen = false
@@ -1765,6 +1785,14 @@ func (model *Model) openSelectedAgentRule() {
 		return
 	}
 	model.openSyntaxHighlightedPager(rule.RuntimeContent, rule.Heading+" · "+displayRuleStatus(*rule))
+}
+
+func (model *Model) openSelectedAgentInstructions() {
+	selected := model.selectedAgent()
+	if selected == nil || selected.Rule.Path == "" {
+		return
+	}
+	model.openPager(selected.Rule.Path, filepath.Base(selected.Rule.Path))
 }
 
 func renderUnifiedRuleDiff(rule agent.RuleSummary) string {

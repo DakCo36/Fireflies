@@ -152,7 +152,7 @@ func TestModelKeepsKeyHintsAtTerminalBottomAcrossPages(t *testing.T) {
 
 func TestModelChangesAgentDetailKeyHints(t *testing.T) {
 	model := update(sizedModel(t, testAgency(t)), key(tea.KeyEnter))
-	for _, value := range []string{"↑↓ Navigate", "Enter Actions", "V View", "H/L Tabs", "Esc Back", "R Refresh", "Q Quit"} {
+	for _, value := range []string{"↑↓ Navigate", "Enter Actions", "V Show AGENTS.md", "H/L Tabs", "Esc Back", "R Refresh", "Q Quit"} {
 		if footer := lastViewLine(model); !strings.Contains(footer, value) {
 			t.Fatalf("Agent Rule key hints missing %q: %q", value, footer)
 		}
@@ -176,6 +176,56 @@ func TestModelChangesAgentDetailKeyHints(t *testing.T) {
 		if strings.Contains(footer, value) {
 			t.Fatalf("Usage key hints contain unavailable action %q: %q", value, footer)
 		}
+	}
+}
+
+func TestModelOpensAgentInstructionFileWithV(t *testing.T) {
+	agency := testAgency(t)
+	path := agency.Config.Agents[0].RulePath
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("# Local Agent Instructions\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	model := update(sizedModel(t, agency), key(tea.KeyEnter))
+	if footer := lastViewLine(model); !strings.Contains(footer, "V Show AGENTS.md") {
+		t.Fatalf("Agent Rules key hints missing instruction file: %q", footer)
+	}
+
+	model = update(model, key('v'))
+	view := ansi.Strip(model.View().Content)
+	for _, value := range []string{"AGENTS.md", "# Local Agent Instructions"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("Agent instruction pager missing %q:\n%s", value, view)
+		}
+	}
+
+	model = update(model, key('q'))
+	model = update(model, key('l'))
+	if footer := lastViewLine(model); strings.Contains(footer, "V Show") || !strings.Contains(footer, "V View") {
+		t.Fatalf("Agent Skills key hints contain Agent Rules action: %q", footer)
+	}
+}
+
+func TestModelShowsConfiguredAgentInstructionFilename(t *testing.T) {
+	agency := testAgency(t)
+	configuration := agency.Config
+	configuration.Agents[0].ID = "claude"
+	configuration.Agents[0].Name = "Claude"
+	configuration.Agents[0].RulePath = filepath.Join(filepath.Dir(configuration.Agents[0].RulePath), "CLAUDE.md")
+	loaded, err := app.Load(configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	model := update(sizedModel(t, loaded), key(tea.KeyEnter))
+	if footer := lastViewLine(model); !strings.Contains(footer, "V Show CLAUDE.md") {
+		t.Fatalf("Agent Rules key hints use the wrong instruction filename: %q", footer)
 	}
 }
 
@@ -723,7 +773,7 @@ func TestModelShowsNamespacedRuleAndCopiesIt(t *testing.T) {
 		t.Fatalf("rule namespace missing:\n%s", model.View().Content)
 	}
 	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "copy") {
+	if !strings.Contains(model.View().Content, "Copy") {
 		t.Fatalf("rule action missing copy:\n%s", model.View().Content)
 	}
 	model = update(model, key(tea.KeyEnter))
@@ -734,6 +784,27 @@ func TestModelShowsNamespacedRuleAndCopiesIt(t *testing.T) {
 	for _, value := range []string{"<!-- agency:rules:start -->", "# Language", "Read [Language]("} {
 		if !strings.Contains(string(content), value) {
 			t.Fatalf("runtime rule missing %q:\n%s", value, content)
+		}
+	}
+}
+
+func TestModelShowsShortAgentRuleActions(t *testing.T) {
+	agency := testAgency(t)
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+
+	view := ansi.Strip(model.View().Content)
+	for _, value := range []string{"View", "Delete", "Cancel"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("Agent Rule action missing %q:\n%s", value, view)
+		}
+	}
+	for _, value := range []string{"view source", "view agent", "delete from agent"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("Agent Rule action still contains %q:\n%s", value, view)
 		}
 	}
 }
@@ -890,17 +961,13 @@ func TestModelDiffsViewsAndDeletesManagedRule(t *testing.T) {
 		}
 	}
 	model = update(model, key('q'))
-	model = update(model, key(tea.KeyEnter))
-	for range 3 {
-		model = update(model, key(tea.KeyRight))
-	}
-	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('v'))
 	if !strings.Contains(model.View().Content, "Use before choosing response language") {
-		t.Fatalf("runtime rule pager missing:\n%s", model.View().Content)
+		t.Fatalf("Agent instruction pager missing runtime Rule:\n%s", model.View().Content)
 	}
 	model = update(model, key('q'))
 	model = update(model, key(tea.KeyEnter))
-	for range 4 {
+	for range 3 {
 		model = update(model, key(tea.KeyRight))
 	}
 	model = update(model, key(tea.KeyEnter))
