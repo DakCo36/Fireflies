@@ -197,15 +197,12 @@ func TestModelOpensAgentInstructionFileWithV(t *testing.T) {
 		t.Fatalf("Agent Rules key hints missing instruction file: %q", footer)
 	}
 
-	model = update(model, key('v'))
-	view := ansi.Strip(model.View().Content)
-	for _, value := range []string{"AGENTS.md", "# Local Agent Instructions"} {
-		if !strings.Contains(view, value) {
-			t.Fatalf("Agent instruction pager missing %q:\n%s", value, view)
-		}
+	updated, command := model.Update(key('v'))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("Agent instruction View did not launch Helix")
 	}
 
-	model = update(model, key('q'))
 	model = update(model, key('l'))
 	if footer := lastViewLine(model); strings.Contains(footer, "V Show") || !strings.Contains(footer, "V View") {
 		t.Fatalf("Agent Skills key hints contain Agent Rules action: %q", footer)
@@ -538,22 +535,13 @@ func TestModelViewsSelectedSkillSourceWithV(t *testing.T) {
 	model = update(model, key('l'))
 	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
-	model = update(model, key('v'))
-	view := model.View().Content
-	if !strings.Contains(view, "description: Test skill") {
-		t.Fatalf("Skill source pager missing content:\n%s", view)
+	updated, command := model.Update(key('v'))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("Skill source View did not launch Helix")
 	}
-	footer := lastViewLine(model)
-	for _, value := range []string{"↑↓ Scroll", "PgUp/PgDn Page", "Enter/Esc/Q Close"} {
-		if !strings.Contains(footer, value) {
-			t.Fatalf("pager key hints missing %q: %q", value, footer)
-		}
-	}
-	if strings.Contains(ansi.Strip(view), "j/k scroll") || strings.Contains(ansi.Strip(view), "q close") {
-		t.Fatalf("pager duplicates key hints inside panel:\n%s", view)
-	}
-	if lines := strings.Split(ansi.Strip(view), "\n"); len(lines) != 30 {
-		t.Fatalf("pager height = %d, want 30:\n%s", len(lines), view)
+	if strings.Contains(lastViewLine(model), "Enter/Esc/Q Close") {
+		t.Fatalf("Skill source View opened the internal pager:\n%s", model.View().Content)
 	}
 }
 
@@ -714,9 +702,13 @@ func TestModelNavigatesRuleSourceCatalog(t *testing.T) {
 func TestModelViewsSelectedRuleSourceWithV(t *testing.T) {
 	model := sizedModel(t, testAgency(t))
 	model = update(model, key('l'))
-	model = update(model, key('v'))
-	if !strings.Contains(model.View().Content, "description: Use before choosing response language") {
-		t.Fatalf("Rule source pager missing content:\n%s", model.View().Content)
+	updated, command := model.Update(key('v'))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("Rule source View did not launch Helix")
+	}
+	if strings.Contains(lastViewLine(model), "Enter/Esc/Q Close") {
+		t.Fatalf("Rule source View opened the internal pager:\n%s", model.View().Content)
 	}
 }
 
@@ -809,6 +801,94 @@ func TestModelShowsShortAgentRuleActions(t *testing.T) {
 	}
 }
 
+func TestModelRuleViewUsesExternalViewer(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+
+	updated, command := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("Rule View did not launch the external viewer")
+	}
+	if strings.Contains(model.View().Content, "Enter/Esc/Q Close") {
+		t.Fatalf("Rule View opened the internal pager:\n%s", model.View().Content)
+	}
+}
+
+func TestModelAgentInstructionsViewUsesExternalViewer(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+
+	updated, command := model.Update(key('v'))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("Show AGENTS.md did not launch the external viewer")
+	}
+	if strings.Contains(model.View().Content, "Enter/Esc/Q Close") {
+		t.Fatalf("Show AGENTS.md opened the internal pager:\n%s", model.View().Content)
+	}
+}
+
+func TestModelViewShowsMissingFileError(t *testing.T) {
+	agency := testAgency(t)
+	model := sizedModel(t, agency)
+	model = update(model, key('l'))
+	if err := os.Remove(filepath.Join(agency.Config.RuleSources[0].Path, "language.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, command := model.Update(key('v'))
+	model = updated.(*tui.Model)
+	if command != nil {
+		t.Fatal("missing Rule source unexpectedly launched the viewer")
+	}
+	view := model.View().Content
+	if !strings.Contains(view, "Error") || !strings.Contains(view, "read file for viewing") {
+		t.Fatalf("missing Rule source error not shown:\n%s", view)
+	}
+}
+
+func TestModelCustomRuleViewUsesExternalViewer(t *testing.T) {
+	agency := testAgency(t)
+	path := agency.Config.Agents[0].RulePath
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("# Local Agent Instructions\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('j'))
+	model = update(model, key(tea.KeyEnter))
+
+	updated, command := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatalf("custom Rule View did not launch Helix:\n%s", model.View().Content)
+	}
+}
+
+func TestModelAgentSkillShortcutUsesExternalViewer(t *testing.T) {
+	model := sizedModel(t, testAgency(t))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('l'))
+
+	updated, command := model.Update(key('v'))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatalf("Agent Skill View did not launch Helix:\n%s", model.View().Content)
+	}
+}
+
 func TestModelCopiesMissingSkillFromSelectedAgent(t *testing.T) {
 	agency := testAgency(t)
 	model := sizedModel(t, agency)
@@ -818,20 +898,80 @@ func TestModelCopiesMissingSkillFromSelectedAgent(t *testing.T) {
 		t.Fatalf("Agent skill view missing source skill:\n%s", view)
 	}
 	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "copy") {
-		t.Fatalf("skill action missing copy:\n%s", model.View().Content)
+	view := ansi.Strip(model.View().Content)
+	for _, value := range []string{"Copy", "View", "Cancel"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("missing Skill action missing %q:\n%s", value, view)
+		}
+	}
+	for _, value := range []string{"view source", "view runtime", "delete", "diff", "overwrite"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("missing Skill action contains %q:\n%s", value, view)
+		}
 	}
 	model = update(model, key(tea.KeyEnter))
 	runtime := filepath.Join(agency.Config.Agents[0].SkillPath, "example", "SKILL.md")
 	if _, err := os.Stat(runtime); err != nil {
 		t.Fatalf("runtime skill missing: %v", err)
 	}
-	if !strings.Contains(model.View().Content, "ok") {
+	if !strings.Contains(model.View().Content, "synced") {
 		t.Fatalf("skill status did not reload:\n%s", model.View().Content)
 	}
 }
 
-func TestModelConfirmsProviderOverwrite(t *testing.T) {
+func TestModelShowsSyncedSkillActions(t *testing.T) {
+	agency := testAgency(t)
+	row := agency.Skills.SourceRows()[0]
+	if _, err := agency.Skills.Copy(row, "Codex", false); err != nil {
+		t.Fatal(err)
+	}
+
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('l'))
+	model = update(model, key(tea.KeyEnter))
+	view := ansi.Strip(model.View().Content)
+	for _, value := range []string{"View", "Delete", "Cancel"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("synced Skill action missing %q:\n%s", value, view)
+		}
+	}
+	for _, value := range []string{"Copy", "Overwrite", "Diff", "view source", "view runtime"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("synced Skill action contains %q:\n%s", value, view)
+		}
+	}
+
+	updated, command := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("synced Skill View did not launch Helix")
+	}
+}
+
+func TestModelDeletesSyncedAgentSkillWithoutConfirmation(t *testing.T) {
+	agency := testAgency(t)
+	row := agency.Skills.SourceRows()[0]
+	if _, err := agency.Skills.Copy(row, "Codex", false); err != nil {
+		t.Fatal(err)
+	}
+	runtime := filepath.Join(agency.Config.Agents[0].SkillPath, "example")
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('l'))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyRight))
+	model = update(model, key(tea.KeyEnter))
+
+	if _, err := os.Stat(runtime); !os.IsNotExist(err) {
+		t.Fatalf("synced Agent Skill still exists: %v", err)
+	}
+	if strings.Contains(model.View().Content, "Confirm") {
+		t.Fatalf("synced Agent Skill Delete requested confirmation:\n%s", model.View().Content)
+	}
+}
+
+func TestModelOverwritesAgentSkillWithoutConfirmation(t *testing.T) {
 	agency := testAgency(t)
 	runtime := filepath.Join(agency.Config.Agents[0].SkillPath, "example")
 	writeSkill(t, runtime, "example", "old")
@@ -842,17 +982,56 @@ func TestModelConfirmsProviderOverwrite(t *testing.T) {
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "overwrite") {
-		t.Fatalf("overwrite action missing:\n%s", model.View().Content)
+	view := ansi.Strip(model.View().Content)
+	for _, value := range []string{"Overwrite", "Diff", "Delete", "Cancel"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("overwrite Skill action missing %q:\n%s", value, view)
+		}
+	}
+	for _, value := range []string{"View", "view runtime", "view source", "Copy"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("overwrite Skill action contains %q:\n%s", value, view)
+		}
 	}
 	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "Codex:example") || !strings.Contains(model.View().Content, "personal:example") {
-		t.Fatalf("overwrite confirmation lacks providers:\n%s", model.View().Content)
-	}
-	model = update(model, key('y'))
 	content, err := os.ReadFile(filepath.Join(runtime, "body.txt"))
 	if err != nil || string(content) != "source" {
 		t.Fatalf("overwritten body = %q, error = %v", content, err)
+	}
+	if strings.Contains(model.View().Content, "Confirm") {
+		t.Fatalf("Agent Skill Overwrite requested confirmation:\n%s", model.View().Content)
+	}
+}
+
+func TestModelOverwritesAgentRuleWithoutConfirmation(t *testing.T) {
+	agency := testAgency(t)
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+
+	sourcePath := filepath.Join(agency.Config.RuleSources[0].Path, "language.md")
+	content := "---\ntitle: Language\ndescription: Use when choosing response language\n---\n\nKorean\n"
+	if err := os.WriteFile(sourcePath, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model = sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyEnter))
+
+	runtimeContent, err := os.ReadFile(agency.Config.Agents[0].RulePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(runtimeContent), "Use when choosing response language") {
+		t.Fatalf("Agent Rule was not overwritten:\n%s", runtimeContent)
+	}
+	if strings.Contains(model.View().Content, "Confirm") {
+		t.Fatalf("Agent Rule Overwrite requested confirmation:\n%s", model.View().Content)
 	}
 }
 
@@ -870,6 +1049,69 @@ func TestModelShowsRuntimeOnlySkillAsExtra(t *testing.T) {
 			t.Fatalf("extra skill missing %q:\n%s", value, model.View().Content)
 		}
 	}
+
+	model = update(model, key('j'))
+	model = update(model, key(tea.KeyEnter))
+	view := ansi.Strip(model.View().Content)
+	for _, value := range []string{"View", "Delete", "Cancel"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("Extra Skill action missing %q:\n%s", value, view)
+		}
+	}
+	for _, value := range []string{"Copy", "Overwrite", "Diff", "view source", "view runtime"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("Extra Skill action contains %q:\n%s", value, view)
+		}
+	}
+
+	updated, command := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("Extra Skill View did not launch Helix")
+	}
+}
+
+func TestModelConfirmsExtraSkillDelete(t *testing.T) {
+	agency := testAgency(t)
+	writeSkill(t, filepath.Join(agency.Config.Agents[0].SkillPath, "manual"), "manual", "manual")
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('l'))
+	model = update(model, key('j'))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyRight))
+	model = update(model, key(tea.KeyEnter))
+
+	if !strings.Contains(model.View().Content, "Confirm") {
+		t.Fatalf("Extra Skill Delete skipped confirmation:\n%s", model.View().Content)
+	}
+}
+
+func TestModelConfirmsCustomRuleDelete(t *testing.T) {
+	agency := testAgency(t)
+	path := agency.Config.Agents[0].RulePath
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("# Local Agent Instructions\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := agency.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	model := sizedModel(t, agency)
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key('j'))
+	model = update(model, key(tea.KeyEnter))
+	model = update(model, key(tea.KeyRight))
+	model = update(model, key(tea.KeyEnter))
+
+	if !strings.Contains(model.View().Content, "Confirm") {
+		t.Fatalf("Custom Rule Delete skipped confirmation:\n%s", model.View().Content)
+	}
 }
 
 func TestModelBlocksInvalidSkillCopy(t *testing.T) {
@@ -883,13 +1125,20 @@ func TestModelBlocksInvalidSkillCopy(t *testing.T) {
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
-	view := model.View().Content
-	if !strings.Contains(view, "invalid skill") || strings.Contains(view, " copy ") {
-		t.Fatalf("invalid skill action =\n%s", view)
+	view := ansi.Strip(model.View().Content)
+	for _, value := range []string{"invalid skill", "View", "Cancel"} {
+		if !strings.Contains(view, value) {
+			t.Fatalf("invalid Skill action missing %q:\n%s", value, view)
+		}
+	}
+	for _, value := range []string{"Copy", "Delete", "Diff", "Overwrite", "view source"} {
+		if strings.Contains(view, value) {
+			t.Fatalf("invalid Skill action contains %q:\n%s", value, view)
+		}
 	}
 }
 
-func TestModelViewsDiffsAndDeletesSkill(t *testing.T) {
+func TestModelDiffsAndDeletesOverwriteSkill(t *testing.T) {
 	agency := testAgency(t)
 	runtime := filepath.Join(agency.Config.Agents[0].SkillPath, "example")
 	writeSkill(t, runtime, "example", "old")
@@ -900,33 +1149,22 @@ func TestModelViewsDiffsAndDeletesSkill(t *testing.T) {
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key('l'))
 	model = update(model, key(tea.KeyEnter))
-	for range 3 {
+	model = update(model, key(tea.KeyRight))
+	updated, command := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("Skill Diff did not launch Helix")
+	}
+	model = update(model, key(tea.KeyEnter))
+	for range 2 {
 		model = update(model, key(tea.KeyRight))
 	}
 	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "name: example") {
-		t.Fatalf("source pager missing content:\n%s", model.View().Content)
-	}
-	model = update(model, key('q'))
-	model = update(model, key(tea.KeyEnter))
-	model = update(model, key(tea.KeyRight))
-	model = update(model, key(tea.KeyRight))
-	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "source") || !strings.Contains(model.View().Content, "runtime") {
-		t.Fatalf("skill diff missing:\n%s", model.View().Content)
-	}
-	model = update(model, key('q'))
-	model = update(model, key(tea.KeyEnter))
-	for range 4 {
-		model = update(model, key(tea.KeyRight))
-	}
-	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "delete ") {
-		t.Fatalf("delete confirmation missing:\n%s", model.View().Content)
-	}
-	model = update(model, key('y'))
 	if _, err := os.Stat(runtime); !os.IsNotExist(err) {
 		t.Fatalf("runtime skill still exists: %v", err)
+	}
+	if strings.Contains(model.View().Content, "Confirm") {
+		t.Fatalf("managed Agent Skill Delete requested confirmation:\n%s", model.View().Content)
 	}
 }
 
@@ -948,39 +1186,30 @@ func TestModelDiffsViewsAndDeletesManagedRule(t *testing.T) {
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyEnter))
 	model = update(model, key(tea.KeyRight))
-	model = update(model, key(tea.KeyEnter))
-	diff := model.View().Content
-	for _, expected := range []string{
-		"--- Agent",
-		"+++ Home",
-		"-Use before choosing response language",
-		"+Use when choosing response language",
-	} {
-		if !strings.Contains(diff, expected) {
-			t.Fatalf("rule diff missing %q:\n%s", expected, diff)
-		}
+	updated, command := model.Update(key(tea.KeyEnter))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("Rule Diff did not launch Helix")
 	}
-	model = update(model, key('q'))
-	model = update(model, key('v'))
-	if !strings.Contains(model.View().Content, "Use before choosing response language") {
-		t.Fatalf("Agent instruction pager missing runtime Rule:\n%s", model.View().Content)
+	updated, command = model.Update(key('v'))
+	model = updated.(*tui.Model)
+	if command == nil {
+		t.Fatal("Agent instruction View did not launch Helix")
 	}
-	model = update(model, key('q'))
 	model = update(model, key(tea.KeyEnter))
 	for range 3 {
 		model = update(model, key(tea.KeyRight))
 	}
 	model = update(model, key(tea.KeyEnter))
-	if !strings.Contains(model.View().Content, "Delete Language") {
-		t.Fatalf("rule delete confirmation missing:\n%s", model.View().Content)
-	}
-	model = update(model, key('y'))
 	runtimeContent, err := os.ReadFile(agency.Config.Agents[0].RulePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(runtimeContent), "# Language") {
 		t.Fatalf("managed rule still exists:\n%s", runtimeContent)
+	}
+	if strings.Contains(model.View().Content, "Confirm") {
+		t.Fatalf("managed Agent Rule Delete requested confirmation:\n%s", model.View().Content)
 	}
 }
 

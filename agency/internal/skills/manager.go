@@ -110,7 +110,7 @@ func (manager *Manager) Rows() ([]string, []TableRow, error) {
 						return nil, nil, err
 					}
 					if equal {
-						status = "ok"
+						status = "synced"
 					} else {
 						status = "overwrite"
 					}
@@ -171,10 +171,14 @@ func (manager *Manager) RowsForTarget(targetName string) ([]TableRow, error) {
 	if targetColumn < 0 {
 		return nil, fmt.Errorf("unknown skill target: %s", targetName)
 	}
-	filtered := make([]TableRow, len(rows))
-	for index, row := range rows {
-		row.Cells = []string{row.DisplayName, row.Cells[targetColumn]}
-		filtered[index] = row
+	filtered := make([]TableRow, 0, len(rows))
+	for _, row := range rows {
+		status := row.Cells[targetColumn]
+		if status == "-" {
+			continue
+		}
+		row.Cells = []string{row.DisplayName, status}
+		filtered = append(filtered, row)
 	}
 	return filtered, nil
 }

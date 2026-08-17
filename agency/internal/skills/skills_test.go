@@ -147,8 +147,8 @@ func TestRowsNamespaceSourcesAndAllowDifferentProvidersPerTarget(t *testing.T) {
 		t.Fatalf("headers = %v", headers)
 	}
 	want := [][]string{
-		{"hello:deploy", "overwrite", "ok"},
-		{"mattpocock:deploy", "ok", "overwrite"},
+		{"hello:deploy", "overwrite", "synced"},
+		{"mattpocock:deploy", "synced", "overwrite"},
 	}
 	got := make([][]string, len(rows))
 	for index := range rows {
@@ -179,6 +179,47 @@ func TestRowsIncludeRuntimeOnlySkillsAsExtra(t *testing.T) {
 	}
 	if got := rows[len(rows)-1].Cells; !reflect.DeepEqual(got, []string{"manual", "extra"}) {
 		t.Fatalf("extra row = %v", got)
+	}
+}
+
+func TestRowsForTargetHideExtraSkillsFromOtherAgents(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	claude := filepath.Join(root, "claude")
+	codex := filepath.Join(root, "codex")
+	writeSkill(t, source, "known", "known", "known")
+	writeSkill(t, claude, "manual", "manual", "manual")
+
+	manager, err := skills.LoadManager(
+		[]config.NamedPath{{Name: "personal", Path: source}},
+		[]config.NamedPath{{Name: "Claude", Path: claude}, {Name: "Codex", Path: codex}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	codexRows, err := manager.RowsForTarget("Codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range codexRows {
+		if row.Skill == "manual" || row.Cells[1] == "-" {
+			t.Fatalf("Codex rows include another Agent's Extra Skill: %#v", codexRows)
+		}
+	}
+
+	claudeRows, err := manager.RowsForTarget("Claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundExtra := false
+	for _, row := range claudeRows {
+		if row.Skill == "manual" && row.Cells[1] == "extra" {
+			foundExtra = true
+		}
+	}
+	if !foundExtra {
+		t.Fatalf("Claude rows do not include its Extra Skill: %#v", claudeRows)
 	}
 }
 
