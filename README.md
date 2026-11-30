@@ -5,3 +5,4 @@
 ## Applications
 
 - [Agency](./agency/README.md): Agent instruction과 skill runtime 동기화 CLI
+- [Raven](./raven/README.md): 멀티 소스 뉴스 TUI 리더 및 데일리 CLI 수집기
