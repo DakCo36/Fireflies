@@ -1,10 +1,9 @@
-image: golang:1.26.5
-
 stages:
   - verify
 
 agency:
   stage: verify
+  image: golang:1.26.5
   before_script:
     - cd agency
     - go mod download
@@ -13,3 +12,17 @@ agency:
     - go vet ./...
     - go test -race ./...
     - go build ./cmd/agency
+
+raven:
+  stage: verify
+  image: ghcr.io/astral-sh/uv:0.13.9-python3.14-trixie-slim
+  variables:
+    UV_LINK_MODE: copy
+  before_script:
+    - cd raven
+    - uv sync --frozen
+  script:
+    - uv run ruff format --check src tests
+    - uv run ruff check src tests
+    - uv run mypy src tests
+    - uv run pytest
