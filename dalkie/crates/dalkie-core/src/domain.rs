@@ -102,6 +102,94 @@ pub enum SessionState {
     Interrupted,
 }
 
+/// Persisted terminal alert awaiting confirmed Matrix delivery (`DAK-273`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTerminalAlert {
+    /// Stable per-turn deduplication key (`explicit:<id>` or `generated:<gen>`).
+    pub turn_token: String,
+    /// Displayable agent turn identifier when the turn carried an explicit `turn_id`.
+    #[serde(default)]
+    pub explicit_turn_id: Option<String>,
+    /// Turn generation that produced this terminal alert.
+    #[serde(default)]
+    pub turn_generation: u64,
+    /// Stable Matrix transaction ID persisted before the first send attempt for idempotent retries.
+    pub txn_id: String,
+    /// Terminal session state (`Completed`, `Failed`, or `Interrupted`).
+    pub state: SessionState,
+    /// Working directory snapshot captured when the turn terminated.
+    pub cwd: String,
+    /// Optional final summary captured from the terminal event (bounded for Matrix event limits).
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Progress message event ID captured and cleared atomically on turn termination.
+    #[serde(default)]
+    pub progress_event_id: Option<String>,
+    /// Optional tool name carried by the terminal event.
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    /// Number of permanent (non-recoverable payload/protocol) send failures observed for this alert.
+    #[serde(default)]
+    pub permanent_failures: u32,
+    /// Number of permission-blocked (`M_FORBIDDEN`) attempts observed for this alert.
+    #[serde(default)]
+    pub permission_blocked_attempts: u32,
+    /// Earliest Unix epoch millisecond at which periodic retry may re-attempt a backed-off alert
+    /// (`0` means immediately eligible).
+    #[serde(default)]
+    pub next_retry_at_ms: u64,
+}
+
+/// Lightweight projection of [`SessionRecord`] returned in [`crate::ipc::IpcResponse::Status`],
+/// omitting persisted outbox alert payloads and replay history to keep IPC frames bounded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatusSummary {
+    /// Composite identifier `(machine_id, agent, session_id)`.
+    pub key: SessionKey,
+    /// Working directory of the session.
+    pub cwd: String,
+    /// Associated Matrix private Room ID, once provisioned.
+    #[serde(default)]
+    pub room_id: Option<String>,
+    /// Whether `room_id` has been linked to its machine Matrix Space via `m.space.child`.
+    #[serde(default)]
+    pub space_linked: bool,
+    /// Current lifecycle state of the session.
+    #[serde(default)]
+    pub status: SessionState,
+    /// Currently active turn identifier, if a turn is in progress.
+    #[serde(default)]
+    pub active_turn_id: Option<String>,
+    /// Most recently finalized turn identifier.
+    #[serde(default)]
+    pub last_completed_turn_id: Option<String>,
+    /// Number of queued terminal alerts awaiting Matrix delivery.
+    #[serde(default)]
+    pub pending_alert_count: usize,
+    /// Last update timestamp in Unix epoch milliseconds.
+    pub updated_at_ms: u64,
+}
+
+impl From<&SessionRecord> for SessionStatusSummary {
+    fn from(record: &SessionRecord) -> Self {
+        Self {
+            key: record.key.clone(),
+            cwd: record.cwd.clone(),
+            room_id: record.room_id.clone(),
+            space_linked: record.space_linked,
+            status: record.status,
+            active_turn_id: if record.is_active_turn_explicit() {
+                record.active_turn_id.clone()
+            } else {
+                None
+            },
+            last_completed_turn_id: record.last_completed_turn_id.clone(),
+            pending_alert_count: record.pending_terminal_alerts.len(),
+            updated_at_ms: record.updated_at_ms,
+        }
+    }
+}
+
 /// Persisted state and Matrix Room association for a single coding agent session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -121,14 +209,50 @@ pub struct SessionRecord {
     /// Currently active turn identifier, if a turn is in progress.
     #[serde(default)]
     pub active_turn_id: Option<String>,
+    /// Whether `active_turn_id` came explicitly from the agent (`None` on legacy stores implies
+    /// explicit whenever `active_turn_id` is non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_explicit: Option<bool>,
+    /// Timestamp (Unix ms) when the currently active turn began.
+    #[serde(default)]
+    pub active_turn_started_at_ms: u64,
+    /// Monotonically increasing local turn generation distinguishing turns with or without IDs.
+    #[serde(default)]
+    pub turn_generation: u64,
+    /// Monotonically increasing per-session revision incremented on every accepted event.
+    #[serde(default)]
+    pub event_revision: u64,
     /// Matrix event ID of the single progress message updated during a long turn.
     #[serde(default)]
     pub progress_event_id: Option<String>,
-    /// Most recently finalized turn identifier (prevents duplicate terminal alerts).
+    /// Most recently finalized turn identifier (prevents duplicate terminal state updates).
     #[serde(default)]
     pub last_completed_turn_id: Option<String>,
+    /// Most recent turn identifier whose terminal Matrix notification was successfully sent.
+    #[serde(default)]
+    pub last_notified_turn_id: Option<String>,
+    /// Bounded FIFO history of recently notified terminal turn tokens for replay deduplication.
+    #[serde(default)]
+    pub notified_turn_tokens: Vec<String>,
+    /// Persisted terminal alerts awaiting confirmed Matrix delivery.
+    #[serde(default)]
+    pub pending_terminal_alerts: Vec<PendingTerminalAlert>,
     /// Last update timestamp in Unix epoch milliseconds.
     pub updated_at_ms: u64,
+}
+
+impl SessionRecord {
+    /// Returns whether [`Self::active_turn_id`] represents an explicit agent-supplied turn ID.
+    ///
+    /// Legacy records persisted before `active_turn_explicit` existed deserialize as `None` and
+    /// preserve explicit semantics whenever `active_turn_id` is non-empty.
+    pub fn is_active_turn_explicit(&self) -> bool {
+        self.active_turn_explicit.unwrap_or_else(|| {
+            self.active_turn_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+        })
+    }
 }
 
 /// Normalized lifecycle event kind emitted by an agent adapter.

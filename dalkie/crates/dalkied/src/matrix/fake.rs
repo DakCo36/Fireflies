@@ -35,9 +35,14 @@ struct FakeState {
     space_links: Vec<(String, String)>,
     typing_history: Vec<(String, bool)>,
     messages: Vec<FakeMessage>,
+    sent_txns: HashMap<(String, String), String>,
     verified_devices: HashSet<(String, String)>,
     disconnected: bool,
     fail_space_link: bool,
+    fail_typing: bool,
+    fail_edit: bool,
+    failing_rooms: HashSet<String>,
+    permission_denied_rooms: HashSet<String>,
 }
 
 /// Thread-safe in-memory [`Messenger`] double for offline verification and tests.
@@ -65,6 +70,38 @@ impl FakeMessenger {
     /// Simulates failures when sending `m.space.child` room-to-space links.
     pub fn set_fail_space_link(&self, fail: bool) {
         self.state.lock().expect("lock fake state").fail_space_link = fail;
+    }
+
+    /// Simulates failures on [`Messenger::set_typing`].
+    pub fn set_fail_typing(&self, fail: bool) {
+        self.state.lock().expect("lock fake state").fail_typing = fail;
+    }
+
+    /// Simulates failures on [`Messenger::edit_message`].
+    pub fn set_fail_edit(&self, fail: bool) {
+        self.state.lock().expect("lock fake state").fail_edit = fail;
+    }
+
+    /// Marks `room_id` to fail typing/message operations (used to verify partial-failure resilience).
+    pub fn set_room_failing(&self, room_id: impl Into<String>, failing: bool) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        let id = room_id.into();
+        if failing {
+            guard.failing_rooms.insert(id);
+        } else {
+            guard.failing_rooms.remove(&id);
+        }
+    }
+
+    /// Marks `room_id` to reject sends with [`MessengerError::PermissionDenied`] (`M_FORBIDDEN`).
+    pub fn set_room_permission_denied(&self, room_id: impl Into<String>, denied: bool) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        let id = room_id.into();
+        if denied {
+            guard.permission_denied_rooms.insert(id);
+        } else {
+            guard.permission_denied_rooms.remove(&id);
+        }
     }
 
     /// Returns all recorded `(space_id, room_id)` links emitted via [`Messenger::link_room_to_space`].
@@ -212,6 +249,11 @@ impl Messenger for FakeMessenger {
             if guard.disconnected {
                 return Err(MessengerError::Disconnected("simulated offline".into()));
             }
+            if guard.fail_typing || guard.failing_rooms.contains(room_id) {
+                return Err(MessengerError::OperationFailed(
+                    "simulated typing failure".into(),
+                ));
+            }
             guard.typing_history.push((room_id.to_owned(), typing));
             Ok(())
         })
@@ -230,7 +272,57 @@ impl Messenger for FakeMessenger {
             if guard.disconnected {
                 return Err(MessengerError::Disconnected("simulated offline".into()));
             }
+            if guard.permission_denied_rooms.contains(room_id) {
+                return Err(MessengerError::PermissionDenied(
+                    "simulated M_FORBIDDEN".into(),
+                ));
+            }
+            if guard.failing_rooms.contains(room_id) {
+                return Err(MessengerError::OperationFailed(
+                    "simulated room send failure".into(),
+                ));
+            }
             let event_id = format!("$ev-{}", self.seq.fetch_add(1, Ordering::Relaxed));
+            guard.messages.push(FakeMessage {
+                event_id: event_id.clone(),
+                room_id: room_id.to_owned(),
+                body: body.to_owned(),
+                replaces_event_id: None,
+            });
+            Ok(event_id)
+        })
+    }
+
+    fn send_message_with_txn_id<'a>(
+        &'a self,
+        room_id: &'a str,
+        body: &'a str,
+        txn_id: &'a str,
+    ) -> BoxFuture<'a, Result<String, MessengerError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| MessengerError::OperationFailed("fake state lock poisoned".into()))?;
+            if guard.disconnected {
+                return Err(MessengerError::Disconnected("simulated offline".into()));
+            }
+            if guard.permission_denied_rooms.contains(room_id) {
+                return Err(MessengerError::PermissionDenied(
+                    "simulated M_FORBIDDEN".into(),
+                ));
+            }
+            if guard.failing_rooms.contains(room_id) {
+                return Err(MessengerError::OperationFailed(
+                    "simulated room send failure".into(),
+                ));
+            }
+            let key = (room_id.to_owned(), txn_id.to_owned());
+            if let Some(existing) = guard.sent_txns.get(&key) {
+                return Ok(existing.clone());
+            }
+            let event_id = format!("$ev-{}", self.seq.fetch_add(1, Ordering::Relaxed));
+            guard.sent_txns.insert(key, event_id.clone());
             guard.messages.push(FakeMessage {
                 event_id: event_id.clone(),
                 room_id: room_id.to_owned(),
@@ -254,6 +346,11 @@ impl Messenger for FakeMessenger {
                 .map_err(|_| MessengerError::OperationFailed("fake state lock poisoned".into()))?;
             if guard.disconnected {
                 return Err(MessengerError::Disconnected("simulated offline".into()));
+            }
+            if guard.fail_edit || guard.failing_rooms.contains(room_id) {
+                return Err(MessengerError::OperationFailed(
+                    "simulated edit failure".into(),
+                ));
             }
             let event_id = format!("$ev-{}", self.seq.fetch_add(1, Ordering::Relaxed));
             guard.messages.push(FakeMessage {

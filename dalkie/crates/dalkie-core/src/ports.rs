@@ -76,7 +76,17 @@ pub enum MessengerError {
     #[error("messenger not connected: {0}")]
     Disconnected(String),
 
-    /// Creating a Space/Room or sending an event failed.
+    /// Homeserver rejected the request due to room or account permissions (`M_FORBIDDEN`).
+    /// Recoverable once an operator restores permissions; must not be auto-deleted.
+    #[error("messenger permission denied: {0}")]
+    PermissionDenied(String),
+
+    /// Homeserver permanently rejected the payload or protocol request (`M_TOO_LARGE`, malformed
+    /// JSON/parameters, unsupported room version). Retrying the identical payload will not succeed.
+    #[error("permanent messenger failure: {0}")]
+    PermanentFailure(String),
+
+    /// Transport, server, or ambiguous operational error eligible for retry.
     #[error("messenger operation failed: {0}")]
     OperationFailed(String),
 }
@@ -118,6 +128,18 @@ pub trait Messenger: Send + Sync {
         room_id: &'a str,
         body: &'a str,
     ) -> BoxFuture<'a, Result<String, MessengerError>>;
+
+    /// Sends a plain-text message using an explicit idempotent transaction ID so retries after
+    /// transient failures or marker-persistence errors never duplicate messages.
+    fn send_message_with_txn_id<'a>(
+        &'a self,
+        room_id: &'a str,
+        body: &'a str,
+        txn_id: &'a str,
+    ) -> BoxFuture<'a, Result<String, MessengerError>> {
+        let _ = txn_id;
+        self.send_message(room_id, body)
+    }
 
     /// Replaces an existing message identified by `target_event_id` in `room_id`.
     fn edit_message<'a>(

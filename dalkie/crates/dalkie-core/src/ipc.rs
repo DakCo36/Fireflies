@@ -12,10 +12,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 
-use crate::domain::{AgentEvent, AgentKind, SessionRecord};
+use crate::domain::{AgentEvent, AgentKind, SessionStatusSummary};
 
-/// Upper bound on a single newline-delimited JSON IPC frame (256 KiB).
-pub const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
+/// Maximum raw hook stdin payload accepted by `dalkie hook` (262,143 bytes pre-newline).
+pub const MAX_HOOK_PAYLOAD_BYTES: usize = 256 * 1024 - 1;
+/// Upper bound on a single newline-delimited JSON IPC frame (2 MiB, accommodating
+/// worst-case 6x JSON escaping of [`MAX_HOOK_PAYLOAD_BYTES`] plus envelope metadata and newline).
+pub const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
 /// Default client timeout so hook invocations never stall an agent CLI.
 pub const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_millis(1_500);
 
@@ -31,6 +34,9 @@ pub enum IpcRequest {
     HookEvent {
         agent: AgentKind,
         raw_payload: String,
+        /// Optional hook-invocation timestamp in Unix epoch milliseconds captured by the CLI.
+        #[serde(default)]
+        occurred_at_ms: Option<u64>,
     },
     /// Forward an already-normalized lifecycle event.
     NormalizedEvent(AgentEvent),
@@ -47,7 +53,7 @@ pub enum IpcResponse {
         version: String,
         machine_id: String,
         session_count: usize,
-        sessions: Vec<SessionRecord>,
+        sessions: Vec<SessionStatusSummary>,
     },
     /// Event was accepted by the daemon.
     Accepted,
@@ -299,5 +305,59 @@ mod tests {
             .expect("must refuse regular file");
         assert!(matches!(err, IpcError::NotASocket(_)));
         assert_eq!(fs::read(&regular_file).expect("still exists"), b"keep me");
+    }
+
+    #[tokio::test]
+    async fn hook_event_frame_accommodates_full_payload_budget_with_timestamp() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("frame-budget.sock");
+        let prefix = "{\"session_id\":\"s1\",\"cwd\":\"/tmp\",\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"";
+        let suffix = "\"}";
+        let filler_len = MAX_HOOK_PAYLOAD_BYTES - prefix.len() - suffix.len();
+        let raw_payload = format!("{prefix}{}{suffix}", "a".repeat(filler_len));
+        assert_eq!(raw_payload.len(), MAX_HOOK_PAYLOAD_BYTES);
+
+        let request = IpcRequest::HookEvent {
+            agent: AgentKind::Codex,
+            raw_payload,
+            occurred_at_ms: Some(u64::MAX),
+        };
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &request, &path)
+            .await
+            .expect("full hook payload with timestamp and newline must fit within IPC frame limit");
+        assert!(buf.len() <= MAX_IPC_FRAME_BYTES);
+        assert_eq!(buf.last(), Some(&b'\n'));
+
+        let mut slice = buf.as_slice();
+        let decoded: IpcRequest = read_frame(&mut slice, &path)
+            .await
+            .expect("round-trip decode");
+        assert_eq!(decoded, request);
+    }
+
+    #[tokio::test]
+    async fn hook_event_frame_accommodates_worst_case_json_escaping() {
+        let path = PathBuf::from("/tmp/dalkie-test.sock");
+        // Control characters expand up to 6 bytes each (`\u0001`) when JSON-escaped.
+        let raw_payload = "\u{0001}".repeat(MAX_HOOK_PAYLOAD_BYTES);
+        let request = IpcRequest::HookEvent {
+            agent: AgentKind::Codex,
+            raw_payload,
+            occurred_at_ms: Some(u64::MAX),
+        };
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &request, &path)
+            .await
+            .expect("worst-case escaped hook payload must fit within IPC frame limit");
+        assert!(buf.len() <= MAX_IPC_FRAME_BYTES);
+
+        let mut slice = buf.as_slice();
+        let decoded: IpcRequest = read_frame(&mut slice, &path)
+            .await
+            .expect("round-trip decode");
+        assert_eq!(decoded, request);
     }
 }

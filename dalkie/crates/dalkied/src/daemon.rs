@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dalkie_core::config::Config;
 use dalkie_core::domain::{
-    AgentEvent, AgentEventKind, AgentKind, SessionKey, SessionRecord, SessionState,
+    AgentEvent, AgentEventKind, AgentKind, PendingTerminalAlert, SessionKey, SessionRecord,
+    SessionState, SessionStatusSummary,
 };
 use dalkie_core::ipc::{
     IpcError, IpcRequest, IpcResponse, LocalIpcServer, MAX_IPC_FRAME_BYTES, read_frame, write_frame,
@@ -13,23 +14,30 @@ use dalkie_core::ipc::{
 use dalkie_core::ports::Messenger;
 use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, watch};
-use tokio::time::timeout;
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing::{debug, info, warn};
 
 use crate::adapters::AdapterRegistry;
 use crate::matrix::{MatrixError, RoomProvisioner};
+use crate::notifications::{
+    NotificationCoordinator, NotificationOutcome, RecordedEventTransition,
+    truncate_terminal_summary,
+};
 use crate::store::{SessionStore, StoreError};
 
 const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STATUS_SESSIONS: usize = 128;
 const MAX_CONCURRENT_BLOCKING_IPC: usize = 16;
+const PENDING_ALERT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Per-room refresh cadence keeping the 15-second Matrix typing indicator active with ample headroom.
+const RUNNING_TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(6);
 
 /// Core request processor coordinating session registration, adapter dispatch, and status queries.
 pub struct DaemonCore {
     config: Config,
     store: Arc<dyn SessionStore>,
     adapters: Arc<AdapterRegistry>,
-    provisioner: Option<Arc<RoomProvisioner>>,
+    notifier: Option<Arc<NotificationCoordinator>>,
 }
 
 impl DaemonCore {
@@ -48,17 +56,27 @@ impl DaemonCore {
             config,
             store,
             adapters,
-            provisioner: None,
+            notifier: None,
         }
     }
 
-    /// Attaches a [`Messenger`] backend so sessions automatically provision Matrix Spaces and Rooms.
+    /// Attaches a [`Messenger`] backend so sessions provision Matrix Rooms and emit notifications.
     pub fn with_messenger(mut self, messenger: Arc<dyn Messenger>) -> Self {
-        self.provisioner = Some(Arc::new(RoomProvisioner::new(
+        let provisioner = Arc::new(RoomProvisioner::new(
+            Arc::clone(&self.store),
+            Arc::clone(&messenger),
+        ));
+        self.notifier = Some(Arc::new(NotificationCoordinator::new(
             Arc::clone(&self.store),
             messenger,
+            provisioner,
         )));
         self
+    }
+
+    /// Returns the attached [`NotificationCoordinator`], if a messenger is configured.
+    pub fn notifier(&self) -> Option<Arc<NotificationCoordinator>> {
+        self.notifier.as_ref().map(Arc::clone)
     }
 
     /// Returns a reference to the active daemon configuration.
@@ -101,8 +119,15 @@ impl DaemonCore {
                     space_linked: false,
                     status: item.status,
                     active_turn_id: None,
+                    active_turn_explicit: None,
+                    active_turn_started_at_ms: 0,
+                    turn_generation: 0,
+                    event_revision: 0,
                     progress_event_id: None,
                     last_completed_turn_id: None,
+                    last_notified_turn_id: None,
+                    notified_turn_tokens: Vec::new(),
+                    pending_terminal_alerts: Vec::new(),
                     updated_at_ms: item_updated_at,
                 };
                 let item_cwd = item.cwd;
@@ -144,34 +169,43 @@ impl DaemonCore {
                             .then_with(|| a.key.cmp(&b.key))
                     });
                     sessions.truncate(MAX_STATUS_SESSIONS);
+                    let summaries: Vec<SessionStatusSummary> =
+                        sessions.iter().map(SessionStatusSummary::from).collect();
                     fit_status_response(
                         env!("CARGO_PKG_VERSION").to_owned(),
                         self.config.machine_id.clone(),
                         session_count,
-                        sessions,
+                        summaries,
                     )
                 }
                 Err(err) => IpcResponse::Error {
                     message: format!("failed to list sessions: {err}"),
                 },
             },
-            IpcRequest::HookEvent { agent, raw_payload } => {
-                match self.parse_raw_hook(agent, &raw_payload) {
-                    Ok(event) => self.apply_event(event),
-                    Err(message) => IpcResponse::Error { message },
-                }
-            }
+            IpcRequest::HookEvent {
+                agent,
+                raw_payload,
+                occurred_at_ms,
+            } => match self.parse_raw_hook(agent, &raw_payload, occurred_at_ms) {
+                Ok(event) => self.apply_event(event),
+                Err(message) => IpcResponse::Error { message },
+            },
             IpcRequest::NormalizedEvent(event) => self.apply_event(event),
         }
     }
 
-    fn parse_raw_hook(&self, agent: AgentKind, raw_payload: &str) -> Result<AgentEvent, String> {
+    fn parse_raw_hook(
+        &self,
+        agent: AgentKind,
+        raw_payload: &str,
+        occurred_at_ms: Option<u64>,
+    ) -> Result<AgentEvent, String> {
         let adapter = self
             .adapters
             .get(agent)
             .ok_or_else(|| format!("no adapter registered for `{agent}`"))?;
         adapter
-            .parse_hook(raw_payload, now_unix_ms())
+            .parse_hook(raw_payload, occurred_at_ms.unwrap_or_else(now_unix_ms))
             .map_err(|err| err.to_string())
     }
 
@@ -181,25 +215,28 @@ impl DaemonCore {
             event.agent,
             event.session_id.clone(),
         );
-        let cwd = event.cwd.clone();
-        let occurred_at_ms = event.occurred_at_ms;
-        if let Err(err) = self.record_agent_event(event) {
-            return IpcResponse::Error {
-                message: err.to_string(),
-            };
-        }
-        if let Some(provisioner) = self.provisioner.as_ref().map(Arc::clone)
+        let transition = match record_agent_event_in_store(
+            self.store.as_ref(),
+            &self.config.machine_id,
+            event.clone(),
+            self.notifier.is_some(),
+        ) {
+            Ok(transition) => transition,
+            Err(err) => {
+                return IpcResponse::Error {
+                    message: err.to_string(),
+                };
+            }
+        };
+        if let Some(notifier) = self.notifier.as_ref().map(Arc::clone)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             handle.spawn(async move {
-                if let Err(err) = provisioner
-                    .ensure_room_for_session(&key, &cwd, occurred_at_ms)
-                    .await
-                {
+                if let Err(err) = notifier.notify_transition(&key, &event, &transition).await {
                     warn!(
                         session = %key.storage_key(),
                         error = %err,
-                        "background Matrix room provisioning failed; session remains tracked locally"
+                        "background Matrix notification failed; session remains tracked locally"
                     );
                 }
             });
@@ -207,131 +244,264 @@ impl DaemonCore {
         IpcResponse::Accepted
     }
 
-    /// Persists an [`AgentEvent`] and awaits Matrix Room provisioning when a messenger is attached.
+    /// Persists an [`AgentEvent`] and awaits Matrix provisioning and notification dispatch.
     pub async fn process_event_sync(
         &self,
         event: AgentEvent,
-    ) -> Result<Option<String>, MatrixError> {
+    ) -> Result<Option<NotificationOutcome>, MatrixError> {
         let key = SessionKey::new(
             &self.config.machine_id,
             event.agent,
             event.session_id.clone(),
         );
-        let cwd = event.cwd.clone();
-        let occurred_at_ms = event.occurred_at_ms;
-        self.record_agent_event(event)?;
-        if let Some(provisioner) = &self.provisioner {
-            let room_id = provisioner
-                .ensure_room_for_session(&key, &cwd, occurred_at_ms)
+        let store = Arc::clone(&self.store);
+        let machine_id = self.config.machine_id.clone();
+        let event_for_store = event.clone();
+        let enqueue_alerts = self.notifier.is_some();
+        let transition = tokio::task::spawn_blocking(move || {
+            record_agent_event_in_store(
+                store.as_ref(),
+                &machine_id,
+                event_for_store,
+                enqueue_alerts,
+            )
+        })
+        .await
+        .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+        if let Some(notifier) = &self.notifier {
+            let outcome = notifier
+                .notify_transition(&key, &event, &transition)
                 .await?;
-            return Ok(Some(room_id));
+            return Ok(Some(outcome));
         }
         Ok(None)
     }
 
     /// Registers or updates a tracked session record atomically from an [`AgentEvent`].
     pub fn record_agent_event(&self, event: AgentEvent) -> Result<(), StoreError> {
-        let key = SessionKey::new(&self.config.machine_id, event.agent, event.session_id);
-        let default = SessionRecord {
-            key: key.clone(),
-            cwd: event.cwd.clone(),
-            room_id: None,
-            space_linked: false,
-            status: SessionState::Idle,
-            active_turn_id: None,
-            progress_event_id: None,
-            last_completed_turn_id: None,
-            updated_at_ms: event.occurred_at_ms,
+        record_agent_event_in_store(
+            self.store.as_ref(),
+            &self.config.machine_id,
+            event,
+            self.notifier.is_some(),
+        )?;
+        Ok(())
+    }
+}
+
+fn record_agent_event_in_store(
+    store: &dyn SessionStore,
+    machine_id: &str,
+    event: AgentEvent,
+    enqueue_terminal_alerts: bool,
+) -> Result<RecordedEventTransition, StoreError> {
+    let key = SessionKey::new(machine_id, event.agent, event.session_id.clone());
+    let default = SessionRecord {
+        key: key.clone(),
+        cwd: event.cwd.clone(),
+        room_id: None,
+        space_linked: false,
+        status: SessionState::Idle,
+        active_turn_id: None,
+        active_turn_explicit: None,
+        active_turn_started_at_ms: 0,
+        turn_generation: 0,
+        event_revision: 0,
+        progress_event_id: None,
+        last_completed_turn_id: None,
+        last_notified_turn_id: None,
+        notified_turn_tokens: Vec::new(),
+        pending_terminal_alerts: Vec::new(),
+        updated_at_ms: event.occurred_at_ms,
+    };
+
+    let mut accepted = false;
+    let mut observed_generation = 0u64;
+    let mut observed_revision = 0u64;
+    let mut observed_explicit_turn_id = None;
+
+    store.update_session(&key, default, &mut |record| {
+        let previous_updated_at = record.updated_at_ms;
+        let is_fresh = event.occurred_at_ms >= previous_updated_at;
+        let terminal_state = match event.kind {
+            AgentEventKind::TurnCompleted => Some(SessionState::Completed),
+            AgentEventKind::TurnFailed => Some(SessionState::Failed),
+            AgentEventKind::TurnInterrupted => Some(SessionState::Interrupted),
+            _ => None,
         };
 
-        self.store.update_session(&key, default, &mut |record| {
-            let previous_updated_at = record.updated_at_ms;
-            let is_fresh = event.occurred_at_ms >= previous_updated_at;
-            let ignored_terminal = matches!(
-                event.kind,
-                AgentEventKind::TurnCompleted
-                    | AgentEventKind::TurnFailed
-                    | AgentEventKind::TurnInterrupted
-            ) && matches!(
-                (event.turn_id.as_deref(), record.active_turn_id.as_deref()),
-                (Some(incoming), Some(active)) if incoming != active
-            );
-            if !ignored_terminal {
+        if let Some(state) = terminal_state {
+            accepted =
+                apply_terminal_transition(record, &event, is_fresh, state, enqueue_terminal_alerts);
+            if accepted {
                 if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
                     record.cwd = event.cwd.clone();
                 }
                 record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
+                record.event_revision = record.event_revision.saturating_add(1);
             }
+            observed_generation = record.turn_generation;
+            observed_revision = record.event_revision;
+            observed_explicit_turn_id = event.turn_id.clone();
+            return;
+        }
 
-            match event.kind {
-                AgentEventKind::SessionStart => {
-                    if is_fresh
-                        && (record.status == SessionState::Completed
-                            || record.status == SessionState::Failed
-                            || record.status == SessionState::Interrupted)
-                    {
+        if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
+            record.cwd = event.cwd.clone();
+        }
+        record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
+
+        let mut bump_revision = false;
+        match event.kind {
+            AgentEventKind::SessionStart => {
+                if is_fresh {
+                    let was_terminal = matches!(
+                        record.status,
+                        SessionState::Completed | SessionState::Failed | SessionState::Interrupted
+                    );
+                    if was_terminal {
                         record.status = SessionState::Idle;
+                        bump_revision = true;
                     }
-                }
-                AgentEventKind::SessionEnd => {
-                    if is_fresh {
-                        record.status = SessionState::Idle;
-                        record.active_turn_id = None;
-                        record.progress_event_id = None;
+                    if was_terminal || record.room_id.is_none() {
+                        accepted = true;
                     }
-                }
-                AgentEventKind::TurnStarted
-                | AgentEventKind::ToolStarted
-                | AgentEventKind::ToolFinished => {
-                    if is_fresh {
-                        record.status = SessionState::Running;
-                        if let Some(turn_id) = &event.turn_id {
-                            record.active_turn_id = Some(turn_id.clone());
-                        }
-                    }
-                }
-                AgentEventKind::ApprovalRequested => {
-                    if is_fresh {
-                        record.status = SessionState::WaitingApproval;
-                        if let Some(turn_id) = &event.turn_id {
-                            record.active_turn_id = Some(turn_id.clone());
-                        }
-                    }
-                }
-                AgentEventKind::TurnCompleted => {
-                    apply_terminal_transition(
-                        record,
-                        &event.turn_id,
-                        is_fresh,
-                        SessionState::Completed,
-                    );
-                }
-                AgentEventKind::TurnFailed => {
-                    apply_terminal_transition(
-                        record,
-                        &event.turn_id,
-                        is_fresh,
-                        SessionState::Failed,
-                    );
-                }
-                AgentEventKind::TurnInterrupted => {
-                    apply_terminal_transition(
-                        record,
-                        &event.turn_id,
-                        is_fresh,
-                        SessionState::Interrupted,
-                    );
                 }
             }
-        })?;
-        Ok(())
+            AgentEventKind::SessionEnd => {
+                if is_fresh {
+                    record.status = SessionState::Idle;
+                    record.active_turn_id = None;
+                    record.active_turn_explicit = None;
+                    record.active_turn_started_at_ms = 0;
+                    record.progress_event_id = None;
+                    accepted = true;
+                    bump_revision = true;
+                }
+            }
+            AgentEventKind::TurnStarted => {
+                if is_fresh {
+                    record.status = SessionState::Running;
+                    match &event.turn_id {
+                        Some(turn_id) => {
+                            let same_explicit = record.is_active_turn_explicit()
+                                && record.active_turn_id.as_deref() == Some(turn_id.as_str());
+                            if !same_explicit {
+                                record.turn_generation = record.turn_generation.saturating_add(1);
+                                record.progress_event_id = None;
+                                record.active_turn_id = Some(turn_id.clone());
+                                record.active_turn_explicit = Some(true);
+                                record.active_turn_started_at_ms = event.occurred_at_ms;
+                            }
+                        }
+                        None => {
+                            record.turn_generation = record.turn_generation.saturating_add(1);
+                            record.progress_event_id = None;
+                            record.active_turn_id =
+                                Some(format!("generated:{}", record.turn_generation));
+                            record.active_turn_explicit = Some(false);
+                            record.active_turn_started_at_ms = event.occurred_at_ms;
+                        }
+                    }
+                    accepted = true;
+                    bump_revision = true;
+                }
+            }
+            AgentEventKind::ToolStarted | AgentEventKind::ToolFinished => {
+                if is_fresh {
+                    record.status = SessionState::Running;
+                    bind_active_turn(record, event.turn_id.as_deref(), event.occurred_at_ms);
+                    accepted = true;
+                    bump_revision = true;
+                }
+            }
+            AgentEventKind::ApprovalRequested => {
+                if is_fresh {
+                    record.status = SessionState::WaitingApproval;
+                    bind_active_turn(record, event.turn_id.as_deref(), event.occurred_at_ms);
+                    accepted = true;
+                    bump_revision = true;
+                }
+            }
+            AgentEventKind::TurnCompleted
+            | AgentEventKind::TurnFailed
+            | AgentEventKind::TurnInterrupted => unreachable!(),
+        }
+
+        if bump_revision {
+            record.event_revision = record.event_revision.saturating_add(1);
+        }
+        observed_generation = record.turn_generation;
+        observed_revision = record.event_revision;
+        observed_explicit_turn_id = if record.is_active_turn_explicit() {
+            record.active_turn_id.clone()
+        } else {
+            None
+        };
+    })?;
+
+    Ok(RecordedEventTransition {
+        accepted,
+        turn_generation: observed_generation,
+        event_revision: observed_revision,
+        explicit_turn_id: observed_explicit_turn_id,
+    })
+}
+
+fn bind_active_turn(
+    record: &mut SessionRecord,
+    incoming_turn_id: Option<&str>,
+    occurred_at_ms: u64,
+) {
+    let active_explicit = record.is_active_turn_explicit();
+    match incoming_turn_id {
+        Some(turn_id) => {
+            if active_explicit && record.active_turn_id.as_deref() == Some(turn_id) {
+                return;
+            }
+            if record.active_turn_id.is_some() && !active_explicit {
+                record.active_turn_id = Some(turn_id.to_owned());
+                record.active_turn_explicit = Some(true);
+                return;
+            }
+            record.turn_generation = record.turn_generation.saturating_add(1);
+            record.progress_event_id = None;
+            record.active_turn_id = Some(turn_id.to_owned());
+            record.active_turn_explicit = Some(true);
+            record.active_turn_started_at_ms = occurred_at_ms;
+        }
+        None => {
+            if record.active_turn_id.is_none() {
+                record.turn_generation = record.turn_generation.saturating_add(1);
+                record.progress_event_id = None;
+                record.active_turn_id = Some(format!("generated:{}", record.turn_generation));
+                record.active_turn_explicit = Some(false);
+                record.active_turn_started_at_ms = occurred_at_ms;
+            }
+        }
     }
 }
 
 /// Runs the local IPC daemon loop until `shutdown` signals `true`.
 pub async fn run_daemon(
     core: Arc<DaemonCore>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), IpcError> {
+    run_daemon_with_intervals(
+        core,
+        shutdown,
+        PENDING_ALERT_RETRY_INTERVAL,
+        RUNNING_TYPING_REFRESH_INTERVAL,
+    )
+    .await
+}
+
+/// Runs the local IPC daemon loop with explicit background retry and typing-refresh cadences.
+pub async fn run_daemon_with_intervals(
+    core: Arc<DaemonCore>,
     mut shutdown: watch::Receiver<bool>,
+    retry_interval: Duration,
+    typing_refresh_interval: Duration,
 ) -> Result<(), IpcError> {
     let server = LocalIpcServer::bind(core.config().socket_path.clone()).await?;
     let socket_path = server.socket_path().to_path_buf();
@@ -353,6 +523,87 @@ pub async fn run_daemon(
             warn!(error = %err, "startup session reconciliation task failed");
         }
     }
+
+    let retry_task = core.notifier().map(|notifier| {
+        let mut retry_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                changed = retry_shutdown.changed() => {
+                    if changed.is_err() || *retry_shutdown.borrow() {
+                        return;
+                    }
+                }
+                res = notifier.sync_reconnected_sessions(now_unix_ms()) => {
+                    match res {
+                        Ok(count) if count > 0 => {
+                            info!(
+                                synced = count,
+                                "synchronized Matrix session state on startup"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, "startup Matrix session sync failed");
+                        }
+                    }
+                }
+            }
+
+            let mut retry_ticker = interval(retry_interval);
+            retry_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            retry_ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    changed = retry_shutdown.changed() => {
+                        if changed.is_err() || *retry_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = retry_ticker.tick() => {
+                        match notifier.retry_pending_terminal_alerts(now_unix_ms()).await {
+                            Ok(count) if count > 0 => {
+                                info!(drained = count, "delivered queued Matrix terminal alerts on retry");
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(error = %err, "scheduled retry of queued Matrix terminal alerts failed");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let typing_task = core.notifier().map(|notifier| {
+        let mut typing_shutdown = shutdown.clone();
+        let poll_interval = (typing_refresh_interval / 4)
+            .clamp(Duration::from_millis(10), Duration::from_millis(250));
+        tokio::spawn(async move {
+            let mut typing_ticker = interval(poll_interval);
+            typing_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            typing_ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    changed = typing_shutdown.changed() => {
+                        if changed.is_err() || *typing_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = typing_ticker.tick() => {
+                        if let Err(err) = notifier
+                            .refresh_running_typing_due(typing_refresh_interval)
+                            .await
+                        {
+                            warn!(error = %err, "periodic Matrix typing refresh failed");
+                        }
+                    }
+                }
+            }
+        })
+    });
 
     info!(
         machine_id = %core.config().machine_id,
@@ -384,6 +635,13 @@ pub async fn run_daemon(
                 }
             }
         }
+    }
+
+    if let Some(task) = retry_task {
+        task.abort();
+    }
+    if let Some(task) = typing_task {
+        task.abort();
     }
 
     Ok(())
@@ -480,33 +738,133 @@ async fn handle_connection(
 
 fn apply_terminal_transition(
     record: &mut SessionRecord,
-    event_turn_id: &Option<String>,
+    event: &AgentEvent,
     is_fresh: bool,
     terminal_state: SessionState,
-) {
-    match (event_turn_id.as_deref(), record.active_turn_id.as_deref()) {
-        (Some(incoming), Some(active)) if incoming != active => return,
-        (Some(_), Some(_)) => {}
-        _ if !is_fresh => return,
+    enqueue_terminal_alerts: bool,
+) -> bool {
+    let active_explicit = record.is_active_turn_explicit();
+    match (
+        event.turn_id.as_deref(),
+        record.active_turn_id.as_deref(),
+        active_explicit,
+    ) {
+        (Some(incoming), Some(active), true) if incoming != active => return false,
+        (Some(incoming), Some(active), true) if incoming == active => {}
+        (None, Some(_), true) => return false,
+        (None, Some(_), false)
+            if !is_fresh || event.occurred_at_ms < record.active_turn_started_at_ms =>
+        {
+            return false;
+        }
+        (None, Some(_), false) => {}
+        _ if !is_fresh => return false,
+        (None, None, _)
+            if matches!(
+                record.status,
+                SessionState::Completed | SessionState::Failed | SessionState::Interrupted
+            ) =>
+        {
+            return false;
+        }
         _ => {}
     }
 
-    record.status = terminal_state;
-    if let Some(turn_id) = event_turn_id
-        .clone()
-        .or_else(|| record.active_turn_id.take())
-    {
-        record.last_completed_turn_id = Some(turn_id);
+    let (turn_token, explicit_turn_id, completed_label) =
+        match (&event.turn_id, &record.active_turn_id, active_explicit) {
+            (Some(tid), _, _) => (format!("explicit:{tid}"), Some(tid.clone()), tid.clone()),
+            (None, Some(active), true) => (
+                format!("explicit:{active}"),
+                Some(active.clone()),
+                active.clone(),
+            ),
+            (None, Some(_), false) => {
+                let token = format!("generated:{}", record.turn_generation);
+                (token.clone(), None, token)
+            }
+            (None, None, _) => {
+                record.turn_generation = record.turn_generation.saturating_add(1);
+                let token = format!("generated:{}", record.turn_generation);
+                (token.clone(), None, token)
+            }
+        };
+
+    let matches_active_explicit =
+        explicit_turn_id.is_some() && active_explicit && record.active_turn_id == explicit_turn_id;
+
+    let already_known = record.notified_turn_tokens.iter().any(|t| t == &turn_token)
+        || record
+            .pending_terminal_alerts
+            .iter()
+            .any(|a| a.turn_token == turn_token)
+        || record.last_notified_turn_id.as_deref() == Some(turn_token.as_str());
+
+    if already_known && !matches_active_explicit {
+        return false;
     }
+
+    let captured_progress = record.progress_event_id.take();
+    let effective_cwd =
+        if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
+            event.cwd.clone()
+        } else {
+            record.cwd.clone()
+        };
+
+    record.status = terminal_state;
+    record.last_completed_turn_id = Some(completed_label);
     record.active_turn_id = None;
-    record.progress_event_id = None;
+    record.active_turn_explicit = None;
+    record.active_turn_started_at_ms = 0;
+
+    if enqueue_terminal_alerts && !already_known {
+        let txn_id = terminal_txn_id(
+            &record.key.storage_key(),
+            record.turn_generation,
+            &turn_token,
+        );
+        record.pending_terminal_alerts.push(PendingTerminalAlert {
+            turn_token,
+            explicit_turn_id,
+            turn_generation: record.turn_generation,
+            txn_id,
+            state: terminal_state,
+            cwd: effective_cwd,
+            summary: truncate_terminal_summary(event.summary.as_deref()),
+            progress_event_id: captured_progress,
+            tool_name: event.tool_name.clone(),
+            permanent_failures: 0,
+            permission_blocked_attempts: 0,
+            next_retry_at_ms: 0,
+        });
+    }
+
+    true
+}
+
+fn terminal_txn_id(storage_key: &str, generation: u64, turn_token: &str) -> String {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    for part in [
+        storage_key.as_bytes(),
+        &generation.to_le_bytes(),
+        turn_token.as_bytes(),
+    ] {
+        for &byte in part {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("dalkie-term-{generation}-{hash:032x}")
 }
 
 fn fit_status_response(
     version: String,
     machine_id: String,
     session_count: usize,
-    mut sessions: Vec<SessionRecord>,
+    mut sessions: Vec<SessionStatusSummary>,
 ) -> IpcResponse {
     loop {
         let candidate = IpcResponse::Status {

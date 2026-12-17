@@ -76,6 +76,7 @@ async fn daemon_registers_sessions_idempotently_and_survives_restart() {
                 .send(&IpcRequest::HookEvent {
                     agent: AgentKind::Codex,
                     raw_payload: payload.to_owned(),
+                    occurred_at_ms: None,
                 })
                 .await
                 .expect("send hook event");

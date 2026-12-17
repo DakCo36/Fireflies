@@ -10,6 +10,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use dalkie_core::config::Config;
 use dalkie_core::domain::{SessionKey, SessionRecord, SessionState};
@@ -18,12 +19,17 @@ use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     CreationContent, Request as CreateRoomRequest, RoomPreset,
 };
+use matrix_sdk::ruma::api::client::typing::create_typing_event::v3::{
+    Request as CreateTypingEventRequest, Typing, TypingInfo,
+};
 use matrix_sdk::ruma::events::InitialStateEvent;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{ReplacementMetadata, RoomMessageEventContent};
 use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::room::RoomType;
-use matrix_sdk::ruma::{DeviceId, EventId, OwnedDeviceId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{
+    DeviceId, EventId, OwnedDeviceId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+};
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::{Client, SessionMeta, SessionTokens};
 use serde::{Deserialize, Serialize};
@@ -38,6 +44,7 @@ const ENV_MATRIX_DEVICE_ID: &str = "DALKIE_MATRIX_DEVICE_ID";
 const ENV_MATRIX_STORE_PASSPHRASE: &str = "DALKIE_MATRIX_STORE_PASSPHRASE";
 const SESSION_FILE_NAME: &str = "session.json";
 const SHORT_SESSION_PREFIX_LEN: usize = 8;
+const MATRIX_TYPING_TIMEOUT: Duration = Duration::from_secs(15);
 
 static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -281,8 +288,109 @@ impl RoomProvisioner {
         }
     }
 
-    /// Ensures the machine Space, private session Room, and `m.space.child` link all exist
-    /// and are persisted atomically.
+    /// Ensures the machine Matrix Space exists and is persisted, without requiring a session slot.
+    pub async fn ensure_space_for_machine(&self, machine_id: &str) -> Result<String, MatrixError> {
+        if let Some(existing) = self.lookup_machine_space(machine_id).await? {
+            return Ok(existing);
+        }
+        let _guard = self.provision_lock.lock().await;
+        self.ensure_space_locked(machine_id).await
+    }
+
+    async fn ensure_space_locked(&self, machine_id: &str) -> Result<String, MatrixError> {
+        match self.lookup_machine_space(machine_id).await? {
+            Some(existing_space) => Ok(existing_space),
+            None => {
+                let created_space = self.messenger.ensure_machine_space(machine_id).await?;
+                let store = Arc::clone(&self.store);
+                let machine_id = machine_id.to_owned();
+                let space_clone = created_space.clone();
+                tokio::task::spawn_blocking(move || {
+                    store.set_machine_space(&machine_id, &space_clone)
+                })
+                .await
+                .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+                Ok(created_space)
+            }
+        }
+    }
+
+    /// Ensures the canonical Matrix Room binding and `m.space.child` link exist for `key`
+    /// independently of bounded session-table capacity, reconciling any currently attached
+    /// session record atomically.
+    pub async fn ensure_room_binding(
+        &self,
+        key: &SessionKey,
+        cwd: &str,
+    ) -> Result<String, MatrixError> {
+        if let Some(binding) = self.lookup_room_binding(key).await?
+            && binding.space_linked
+        {
+            return Ok(binding.room_id);
+        }
+
+        let _guard = self.provision_lock.lock().await;
+        self.ensure_room_binding_locked(key, cwd, None).await
+    }
+
+    async fn ensure_room_binding_locked(
+        &self,
+        key: &SessionKey,
+        cwd: &str,
+        persist_session_at: Option<u64>,
+    ) -> Result<String, MatrixError> {
+        let existing = self.lookup_room_binding(key).await?;
+        if let Some(ref binding) = existing
+            && binding.space_linked
+        {
+            if let Some(now_ms) = persist_session_at
+                && self.lookup_existing_session(key).await?.is_none()
+            {
+                return self
+                    .persist_room_binding(key, cwd, &binding.room_id, true, now_ms)
+                    .await;
+            }
+            return Ok(binding.room_id.clone());
+        }
+
+        let space_id = self.ensure_space_locked(&key.machine_id).await?;
+
+        let room_id = match existing {
+            Some(binding) => binding.room_id,
+            None => {
+                let created_room = self
+                    .messenger
+                    .ensure_session_room(&space_id, key, cwd)
+                    .await?;
+                let canonical = self.save_room_binding(key, &created_room, false).await?;
+                if let Some(now_ms) = persist_session_at
+                    && self.lookup_existing_session(key).await?.is_none()
+                {
+                    let _ = self
+                        .persist_room_binding(key, cwd, &canonical, false, now_ms)
+                        .await?;
+                }
+                canonical
+            }
+        };
+
+        self.messenger
+            .link_room_to_space(&space_id, &room_id)
+            .await?;
+
+        let canonical = self.save_room_binding(key, &room_id, true).await?;
+        if let Some(now_ms) = persist_session_at
+            && self.lookup_existing_session(key).await?.is_none()
+        {
+            return self
+                .persist_room_binding(key, cwd, &canonical, true, now_ms)
+                .await;
+        }
+        Ok(canonical)
+    }
+
+    /// Ensures the machine Space, private session Room, `m.space.child` link, and session record
+    /// binding all exist and are persisted atomically.
     ///
     /// Serializes concurrent calls so two rapid events for the same new session never create
     /// duplicate Matrix Rooms. If creating the Room succeeds but linking `m.space.child` fails,
@@ -302,49 +410,37 @@ impl RoomProvisioner {
         }
 
         let _guard = self.provision_lock.lock().await;
-
-        let existing = self.lookup_existing_session(key).await?;
-        if let Some(ref record) = existing
-            && let Some(ref room_id) = record.room_id
-            && record.space_linked
-        {
-            return Ok(room_id.clone());
-        }
-
-        let space_id = match self.lookup_machine_space(&key.machine_id).await? {
-            Some(existing_space) => existing_space,
-            None => {
-                let created_space = self.messenger.ensure_machine_space(&key.machine_id).await?;
-                let store = Arc::clone(&self.store);
-                let machine_id = key.machine_id.clone();
-                let space_clone = created_space.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.set_machine_space(&machine_id, &space_clone)
-                })
-                .await
-                .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
-                created_space
-            }
-        };
-
-        let room_id = match existing.and_then(|rec| rec.room_id) {
-            Some(existing_room_id) => existing_room_id,
-            None => {
-                let created_room = self
-                    .messenger
-                    .ensure_session_room(&space_id, key, cwd)
-                    .await?;
-                self.persist_room_binding(key, cwd, &created_room, false, now_ms)
-                    .await?
-            }
-        };
-
-        self.messenger
-            .link_room_to_space(&space_id, &room_id)
-            .await?;
-
-        self.persist_room_binding(key, cwd, &room_id, true, now_ms)
+        self.ensure_room_binding_locked(key, cwd, Some(now_ms))
             .await
+    }
+
+    async fn lookup_room_binding(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<crate::store::RoomBinding>, MatrixError> {
+        let store = Arc::clone(&self.store);
+        let key_clone = key.clone();
+        tokio::task::spawn_blocking(move || store.get_room_binding(&key_clone))
+            .await
+            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))?
+            .map_err(MatrixError::from)
+    }
+
+    async fn save_room_binding(
+        &self,
+        key: &SessionKey,
+        room_id: &str,
+        space_linked: bool,
+    ) -> Result<String, MatrixError> {
+        let store = Arc::clone(&self.store);
+        let key_clone = key.clone();
+        let room_owned = room_id.to_owned();
+        let binding = tokio::task::spawn_blocking(move || {
+            store.set_room_binding(&key_clone, &room_owned, space_linked)
+        })
+        .await
+        .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+        Ok(binding.room_id)
     }
 
     async fn persist_room_binding(
@@ -367,8 +463,15 @@ impl RoomProvisioner {
                 space_linked,
                 status: SessionState::Idle,
                 active_turn_id: None,
+                active_turn_explicit: None,
+                active_turn_started_at_ms: 0,
+                turn_generation: 0,
+                event_revision: 0,
                 progress_event_id: None,
                 last_completed_turn_id: None,
+                last_notified_turn_id: None,
+                notified_turn_tokens: Vec::new(),
+                pending_terminal_alerts: Vec::new(),
                 updated_at_ms: now_ms,
             };
             store.update_session(&key_clone, default, &mut |record| {
@@ -654,9 +757,25 @@ impl Messenger for MatrixMessenger {
             let room = self.client.get_room(&parsed_id).ok_or_else(|| {
                 MessengerError::OperationFailed(format!("room not found: {room_id}"))
             })?;
-            room.typing_notice(typing)
+            let own_user_id = self
+                .client
+                .user_id()
+                .ok_or_else(|| MessengerError::Disconnected("Matrix client not logged in".into()))?
+                .to_owned();
+            // Send the typing endpoint directly so the coordinator owns resend cadence without
+            // `Room::typing_notice`'s internal 3-second silent debounce layer.
+            let payload = if typing {
+                Typing::Yes(TypingInfo::new(MATRIX_TYPING_TIMEOUT))
+            } else {
+                Typing::No
+            };
+            let request =
+                CreateTypingEventRequest::new(own_user_id, room.room_id().to_owned(), payload);
+            self.client
+                .send(request)
                 .await
-                .map_err(|err| MessengerError::OperationFailed(err.to_string()))
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            Ok(())
         })
     }
 
@@ -675,6 +794,27 @@ impl Messenger for MatrixMessenger {
                 .send(RoomMessageEventContent::text_plain(body))
                 .await
                 .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            Ok(response.response.event_id.to_string())
+        })
+    }
+
+    fn send_message_with_txn_id<'a>(
+        &'a self,
+        room_id: &'a str,
+        body: &'a str,
+        txn_id: &'a str,
+    ) -> BoxFuture<'a, Result<String, MessengerError>> {
+        Box::pin(async move {
+            let parsed_id = RoomId::parse(room_id)
+                .map_err(|err| MessengerError::PermanentFailure(err.to_string()))?;
+            let room = self.client.get_room(&parsed_id).ok_or_else(|| {
+                MessengerError::OperationFailed(format!("room not found locally: {room_id}"))
+            })?;
+            let response = room
+                .send(RoomMessageEventContent::text_plain(body))
+                .with_transaction_id(OwnedTransactionId::from(txn_id))
+                .await
+                .map_err(classify_matrix_send_error)?;
             Ok(response.response.event_id.to_string())
         })
     }
@@ -700,5 +840,22 @@ impl Messenger for MatrixMessenger {
                 .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
             Ok(())
         })
+    }
+}
+
+fn classify_matrix_send_error(err: matrix_sdk::Error) -> MessengerError {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+
+    match err.client_api_error_kind() {
+        Some(ErrorKind::Forbidden) => MessengerError::PermissionDenied(err.to_string()),
+        Some(
+            ErrorKind::TooLarge
+            | ErrorKind::BadJson
+            | ErrorKind::NotJson
+            | ErrorKind::InvalidParam
+            | ErrorKind::Unrecognized
+            | ErrorKind::UnsupportedRoomVersion,
+        ) => MessengerError::PermanentFailure(err.to_string()),
+        _ => MessengerError::OperationFailed(err.to_string()),
     }
 }
