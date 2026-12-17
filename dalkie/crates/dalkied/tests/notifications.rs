@@ -1,7 +1,8 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use dalkie_core::config::Config;
-use dalkie_core::domain::{AgentEvent, AgentEventKind, AgentKind, SessionKey};
+use dalkie_core::domain::{AgentEvent, AgentEventKind, AgentKind, SessionKey, SessionState};
 use dalkied::adapters::AdapterRegistry;
 use dalkied::daemon::DaemonCore;
 use dalkied::matrix::fake::FakeMessenger;
@@ -686,16 +687,19 @@ async fn legacy_store_preserves_explicit_turn_id_and_daemon_schedules_retry_and_
         Duration::from_millis(40),
     ));
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(
-        messenger
-            .typing_history()
-            .iter()
-            .filter(|(room, typing)| room == "!room-legacy:fake.local" && *typing)
-            .count()
-            >= 2,
-        "daemon must periodically refresh typing while turn is still running"
-    );
+    wait_until(
+        Duration::from_secs(3),
+        "daemon must periodically refresh typing while turn is still running",
+        || {
+            messenger
+                .typing_history()
+                .iter()
+                .filter(|(room, typing)| room == "!room-legacy:fake.local" && *typing)
+                .count()
+                >= 2
+        },
+    )
+    .await;
 
     messenger.set_disconnected(true);
     assert!(
@@ -712,22 +716,252 @@ async fn legacy_store_preserves_explicit_turn_id_and_daemon_schedules_retry_and_
     );
 
     messenger.set_disconnected(false);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_until(
+        Duration::from_secs(3),
+        "run_daemon scheduled retry loop must drain pending alert without any new hook",
+        || {
+            messenger
+                .messages()
+                .into_iter()
+                .any(|m| m.replaces_event_id.is_none() && m.body.contains("legacy turn completed"))
+        },
+    )
+    .await;
 
     let delivered: Vec<_> = messenger
         .messages()
         .into_iter()
         .filter(|m| m.replaces_event_id.is_none() && m.body.contains("legacy turn completed"))
         .collect();
-    assert_eq!(
-        delivered.len(),
-        1,
-        "run_daemon scheduled retry loop must drain pending alert without any new hook"
-    );
+    assert_eq!(delivered.len(), 1);
 
     let _ = tx.send(true);
     daemon_handle
         .await
         .expect("join daemon")
         .expect("clean shutdown");
+}
+
+async fn wait_until(timeout: Duration, message: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if condition() {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{message}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn detached_alert_delivers_at_full_capacity_and_returning_session_gets_new_generation() {
+    use dalkie_core::domain::SessionRecord;
+
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(JsonSessionStore::open(dir.path().join("state.json"), 64).expect("store"));
+    let messenger = Arc::new(FakeMessenger::new(vec!["@wonjae:example.com".to_owned()]));
+    let mut config = Config::default_for_host();
+    config.machine_id = "laptop".to_owned();
+
+    let core = DaemonCore::with_adapters(
+        config,
+        Arc::clone(&store) as _,
+        Arc::new(AdapterRegistry::new()),
+    )
+    .with_messenger(Arc::clone(&messenger) as _);
+
+    // Offline ID-less turn completion creates an unbound completed session with a pending alert.
+    messenger.set_disconnected(true);
+    assert!(
+        core.process_event_sync(event(
+            "evicted-sess",
+            AgentEventKind::TurnCompleted,
+            None,
+            None,
+            Some("first offline completion"),
+            100,
+        ))
+        .await
+        .is_err()
+    );
+    let evicted_key = SessionKey::new("laptop", AgentKind::Codex, "evicted-sess");
+    let first_txn = store
+        .get_session(&evicted_key)
+        .expect("get")
+        .expect("exists")
+        .pending_terminal_alerts[0]
+        .txn_id
+        .clone();
+
+    // Fill all 256 session slots with active Running sessions so `evicted-sess` is evicted into
+    // `detached_alerts` and ZERO session slots remain free.
+    for i in 0..256 {
+        let rec = SessionRecord {
+            key: SessionKey::new("laptop", AgentKind::Codex, format!("running-{i}")),
+            cwd: "/Users/dev/busy".to_owned(),
+            room_id: None,
+            space_linked: false,
+            status: SessionState::Running,
+            active_turn_id: Some("turn-active".to_owned()),
+            active_turn_explicit: Some(true),
+            active_turn_started_at_ms: 200,
+            turn_generation: 1,
+            event_revision: 1,
+            progress_event_id: None,
+            last_completed_turn_id: None,
+            last_notified_turn_id: None,
+            notified_turn_tokens: Vec::new(),
+            pending_terminal_alerts: Vec::new(),
+            updated_at_ms: 200 + i as u64,
+        };
+        store.upsert_session(rec).expect("fill active slot");
+    }
+    assert!(store.get_session(&evicted_key).expect("get").is_none());
+    assert_eq!(store.list_detached_alerts().expect("detached").len(), 1);
+
+    // Reconnect while all 256 session slots are still Running: detached alert must deliver using
+    // detached room binding without requiring a free session slot or creating orphan rooms on retry.
+    messenger.set_disconnected(false);
+    messenger.set_fail_space_link(true);
+    let notifier = core.notifier().expect("notifier");
+    assert!(notifier.retry_pending_terminal_alerts(500).await.is_err());
+    assert_eq!(
+        messenger.rooms().len(),
+        1,
+        "room created once and persisted on detached alert"
+    );
+
+    // Retry after space-link recovers must reuse the persisted detached room ID and deliver.
+    messenger.set_fail_space_link(false);
+    let drained = notifier
+        .retry_pending_terminal_alerts(600)
+        .await
+        .expect("detached alert delivers at full capacity");
+    assert_eq!(drained, 1);
+    assert_eq!(
+        messenger.rooms().len(),
+        1,
+        "retry must reuse persisted detached room instead of creating an orphan room"
+    );
+    assert!(store.list_detached_alerts().expect("detached").is_empty());
+
+    // Free one slot and re-admit `evicted-sess` for another ID-less turn offline: it must get a
+    // strictly higher turn_generation and a distinct txn_id.
+    let mut idle_slot = store
+        .get_session(&SessionKey::new("laptop", AgentKind::Codex, "running-0"))
+        .expect("get")
+        .expect("exists");
+    idle_slot.status = SessionState::Idle;
+    store.upsert_session(idle_slot).expect("free one slot");
+
+    messenger.set_disconnected(true);
+    assert!(
+        core.process_event_sync(event(
+            "evicted-sess",
+            AgentEventKind::TurnCompleted,
+            None,
+            None,
+            Some("second offline completion"),
+            700,
+        ))
+        .await
+        .is_err()
+    );
+    let returned = store
+        .get_session(&evicted_key)
+        .expect("get returned")
+        .expect("re-admitted");
+    assert!(returned.turn_generation > 1);
+    assert_ne!(returned.pending_terminal_alerts[0].txn_id, first_txn);
+}
+
+#[tokio::test]
+async fn permission_denied_alerts_back_off_without_dropping_and_recover() {
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(JsonSessionStore::open(dir.path().join("state.json"), 64).expect("store"));
+    let messenger = Arc::new(FakeMessenger::new(vec!["@wonjae:example.com".to_owned()]));
+    let mut config = Config::default_for_host();
+    config.machine_id = "laptop".to_owned();
+
+    let core = DaemonCore::with_adapters(
+        config,
+        Arc::clone(&store) as _,
+        Arc::new(AdapterRegistry::new()),
+    )
+    .with_messenger(Arc::clone(&messenger) as _);
+
+    let start = core
+        .process_event_sync(event(
+            "perm-sess",
+            AgentEventKind::TurnStarted,
+            Some("turn-perm-1"),
+            None,
+            None,
+            1_000,
+        ))
+        .await
+        .expect("start")
+        .expect("outcome");
+    let room_id = start.room_id;
+    messenger.set_room_permission_denied(&room_id, true);
+
+    assert!(
+        core.process_event_sync(event(
+            "perm-sess",
+            AgentEventKind::TurnCompleted,
+            Some("turn-perm-1"),
+            None,
+            Some("recoverable after permission fix"),
+            2_000,
+        ))
+        .await
+        .is_err()
+    );
+
+    let notifier = core.notifier().expect("notifier");
+    let key = SessionKey::new("laptop", AgentKind::Codex, "perm-sess");
+
+    // During backoff window, periodic retry does not re-hit Matrix or drop the alert.
+    assert_eq!(
+        notifier
+            .retry_pending_terminal_alerts(3_000)
+            .await
+            .expect("skipped during backoff"),
+        0
+    );
+
+    // Even after 6 consecutive permission failures (past MAX_PERMANENT_ALERT_FAILURES=5),
+    // the alert must remain retained for recovery.
+    let mut now_ms = 2_000u64;
+    for _ in 0..6 {
+        now_ms += 4_000_000;
+        assert!(
+            notifier
+                .retry_pending_terminal_alerts(now_ms)
+                .await
+                .is_err()
+        );
+    }
+    let still_retained = store.get_session(&key).expect("get").expect("exists");
+    assert_eq!(still_retained.pending_terminal_alerts.len(), 1);
+    assert_eq!(
+        still_retained.pending_terminal_alerts[0].permanent_failures,
+        0
+    );
+    assert!(still_retained.pending_terminal_alerts[0].permission_blocked_attempts >= 6);
+
+    // Once permissions are restored, sync_reconnected_sessions delivers the alert immediately.
+    messenger.set_room_permission_denied(&room_id, false);
+    notifier
+        .sync_reconnected_sessions(now_ms + 1)
+        .await
+        .expect("recovered after permission restore");
+    let after_recover = store.get_session(&key).expect("get").expect("exists");
+    assert!(after_recover.pending_terminal_alerts.is_empty());
+    assert!(
+        messenger
+            .messages()
+            .iter()
+            .any(|m| m.body.contains("recoverable after permission fix"))
+    );
 }

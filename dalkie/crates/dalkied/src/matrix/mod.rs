@@ -283,6 +283,33 @@ impl RoomProvisioner {
         }
     }
 
+    /// Ensures the machine Matrix Space exists and is persisted, without requiring a session slot.
+    pub async fn ensure_space_for_machine(&self, machine_id: &str) -> Result<String, MatrixError> {
+        if let Some(existing) = self.lookup_machine_space(machine_id).await? {
+            return Ok(existing);
+        }
+        let _guard = self.provision_lock.lock().await;
+        self.ensure_space_locked(machine_id).await
+    }
+
+    async fn ensure_space_locked(&self, machine_id: &str) -> Result<String, MatrixError> {
+        match self.lookup_machine_space(machine_id).await? {
+            Some(existing_space) => Ok(existing_space),
+            None => {
+                let created_space = self.messenger.ensure_machine_space(machine_id).await?;
+                let store = Arc::clone(&self.store);
+                let machine_id = machine_id.to_owned();
+                let space_clone = created_space.clone();
+                tokio::task::spawn_blocking(move || {
+                    store.set_machine_space(&machine_id, &space_clone)
+                })
+                .await
+                .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+                Ok(created_space)
+            }
+        }
+    }
+
     /// Ensures the machine Space, private session Room, and `m.space.child` link all exist
     /// and are persisted atomically.
     ///
@@ -313,21 +340,7 @@ impl RoomProvisioner {
             return Ok(room_id.clone());
         }
 
-        let space_id = match self.lookup_machine_space(&key.machine_id).await? {
-            Some(existing_space) => existing_space,
-            None => {
-                let created_space = self.messenger.ensure_machine_space(&key.machine_id).await?;
-                let store = Arc::clone(&self.store);
-                let machine_id = key.machine_id.clone();
-                let space_clone = created_space.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.set_machine_space(&machine_id, &space_clone)
-                })
-                .await
-                .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
-                created_space
-            }
-        };
+        let space_id = self.ensure_space_locked(&key.machine_id).await?;
 
         let room_id = match existing.and_then(|rec| rec.room_id) {
             Some(existing_room_id) => existing_room_id,
@@ -737,15 +750,14 @@ fn classify_matrix_send_error(err: matrix_sdk::Error) -> MessengerError {
     use matrix_sdk::ruma::api::error::ErrorKind;
 
     match err.client_api_error_kind() {
+        Some(ErrorKind::Forbidden) => MessengerError::PermissionDenied(err.to_string()),
         Some(
             ErrorKind::TooLarge
-            | ErrorKind::Forbidden
             | ErrorKind::BadJson
             | ErrorKind::NotJson
             | ErrorKind::InvalidParam
             | ErrorKind::Unrecognized
-            | ErrorKind::UnsupportedRoomVersion
-            | ErrorKind::NotFound,
+            | ErrorKind::UnsupportedRoomVersion,
         ) => MessengerError::PermanentFailure(err.to_string()),
         _ => MessengerError::OperationFailed(err.to_string()),
     }

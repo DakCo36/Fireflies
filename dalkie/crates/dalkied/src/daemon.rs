@@ -29,7 +29,9 @@ const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STATUS_SESSIONS: usize = 128;
 const MAX_CONCURRENT_BLOCKING_IPC: usize = 16;
 const PENDING_ALERT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-const RUNNING_TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+/// Per-room refresh cadence targeting the `(3s, 4s)` window between `matrix-sdk`'s 3-second
+/// `TYPING_NOTICE_RESEND_TIMEOUT` and Matrix's 4-second `TYPING_NOTICE_TIMEOUT`.
+const RUNNING_TYPING_REFRESH_INTERVAL: Duration = Duration::from_millis(3_300);
 
 /// Core request processor coordinating session registration, adapter dispatch, and status queries.
 pub struct DaemonCore {
@@ -526,26 +528,31 @@ pub async fn run_daemon_with_intervals(
     let retry_task = core.notifier().map(|notifier| {
         let mut retry_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            match notifier.sync_reconnected_sessions(now_unix_ms()).await {
-                Ok(count) if count > 0 => {
-                    info!(
-                        synced = count,
-                        "synchronized Matrix session state on startup"
-                    );
+            tokio::select! {
+                changed = retry_shutdown.changed() => {
+                    if changed.is_err() || *retry_shutdown.borrow() {
+                        return;
+                    }
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(error = %err, "startup Matrix session sync failed");
+                res = notifier.sync_reconnected_sessions(now_unix_ms()) => {
+                    match res {
+                        Ok(count) if count > 0 => {
+                            info!(
+                                synced = count,
+                                "synchronized Matrix session state on startup"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, "startup Matrix session sync failed");
+                        }
+                    }
                 }
             }
 
             let mut retry_ticker = interval(retry_interval);
             retry_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             retry_ticker.tick().await;
-
-            let mut typing_ticker = interval(typing_refresh_interval);
-            typing_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            typing_ticker.tick().await;
 
             loop {
                 tokio::select! {
@@ -565,8 +572,32 @@ pub async fn run_daemon_with_intervals(
                             }
                         }
                     }
+                }
+            }
+        })
+    });
+
+    let typing_task = core.notifier().map(|notifier| {
+        let mut typing_shutdown = shutdown.clone();
+        let poll_interval = (typing_refresh_interval / 4)
+            .clamp(Duration::from_millis(10), Duration::from_millis(250));
+        tokio::spawn(async move {
+            let mut typing_ticker = interval(poll_interval);
+            typing_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            typing_ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    changed = typing_shutdown.changed() => {
+                        if changed.is_err() || *typing_shutdown.borrow() {
+                            break;
+                        }
+                    }
                     _ = typing_ticker.tick() => {
-                        if let Err(err) = notifier.refresh_running_typing().await {
+                        if let Err(err) = notifier
+                            .refresh_running_typing_due(typing_refresh_interval)
+                            .await
+                        {
                             warn!(error = %err, "periodic Matrix typing refresh failed");
                         }
                     }
@@ -608,6 +639,9 @@ pub async fn run_daemon_with_intervals(
     }
 
     if let Some(task) = retry_task {
+        task.abort();
+    }
+    if let Some(task) = typing_task {
         task.abort();
     }
 
@@ -801,6 +835,8 @@ fn apply_terminal_transition(
             progress_event_id: captured_progress,
             tool_name: event.tool_name.clone(),
             permanent_failures: 0,
+            permission_blocked_attempts: 0,
+            next_retry_at_ms: 0,
         });
     }
 

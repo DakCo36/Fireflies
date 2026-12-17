@@ -42,6 +42,7 @@ struct FakeState {
     fail_typing: bool,
     fail_edit: bool,
     failing_rooms: HashSet<String>,
+    permission_denied_rooms: HashSet<String>,
 }
 
 /// Thread-safe in-memory [`Messenger`] double for offline verification and tests.
@@ -89,6 +90,17 @@ impl FakeMessenger {
             guard.failing_rooms.insert(id);
         } else {
             guard.failing_rooms.remove(&id);
+        }
+    }
+
+    /// Marks `room_id` to reject sends with [`MessengerError::PermissionDenied`] (`M_FORBIDDEN`).
+    pub fn set_room_permission_denied(&self, room_id: impl Into<String>, denied: bool) {
+        let mut guard = self.state.lock().expect("lock fake state");
+        let id = room_id.into();
+        if denied {
+            guard.permission_denied_rooms.insert(id);
+        } else {
+            guard.permission_denied_rooms.remove(&id);
         }
     }
 
@@ -260,6 +272,11 @@ impl Messenger for FakeMessenger {
             if guard.disconnected {
                 return Err(MessengerError::Disconnected("simulated offline".into()));
             }
+            if guard.permission_denied_rooms.contains(room_id) {
+                return Err(MessengerError::PermissionDenied(
+                    "simulated M_FORBIDDEN".into(),
+                ));
+            }
             if guard.failing_rooms.contains(room_id) {
                 return Err(MessengerError::OperationFailed(
                     "simulated room send failure".into(),
@@ -289,6 +306,11 @@ impl Messenger for FakeMessenger {
                 .map_err(|_| MessengerError::OperationFailed("fake state lock poisoned".into()))?;
             if guard.disconnected {
                 return Err(MessengerError::Disconnected("simulated offline".into()));
+            }
+            if guard.permission_denied_rooms.contains(room_id) {
+                return Err(MessengerError::PermissionDenied(
+                    "simulated M_FORBIDDEN".into(),
+                ));
             }
             if guard.failing_rooms.contains(room_id) {
                 return Err(MessengerError::OperationFailed(

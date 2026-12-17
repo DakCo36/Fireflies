@@ -76,8 +76,13 @@ pub enum MessengerError {
     #[error("messenger not connected: {0}")]
     Disconnected(String),
 
-    /// Homeserver permanently rejected the request (`M_TOO_LARGE`, `M_FORBIDDEN`, malformed
-    /// identifiers/content, etc.). Retrying the identical payload will not succeed.
+    /// Homeserver rejected the request due to room or account permissions (`M_FORBIDDEN`).
+    /// Recoverable once an operator restores permissions; must not be auto-deleted.
+    #[error("messenger permission denied: {0}")]
+    PermissionDenied(String),
+
+    /// Homeserver permanently rejected the payload or protocol request (`M_TOO_LARGE`, malformed
+    /// JSON/parameters, unsupported room version). Retrying the identical payload will not succeed.
     #[error("permanent messenger failure: {0}")]
     PermanentFailure(String),
 

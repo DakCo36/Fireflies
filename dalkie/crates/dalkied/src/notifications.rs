@@ -4,12 +4,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dalkie_core::domain::{
     AgentEvent, AgentEventKind, PendingTerminalAlert, SessionKey, SessionRecord, SessionState,
 };
 use dalkie_core::ports::{Messenger, MessengerError};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use tracing::{error, warn};
 
 use crate::matrix::{MatrixError, RoomProvisioner};
@@ -21,6 +24,11 @@ const MAX_NOTIFIED_TURNS: usize = 64;
 pub const MAX_TERMINAL_SUMMARY_BYTES: usize = 16 * 1024;
 const TRUNCATION_SUFFIX: &str = "\n… (truncated)";
 const MAX_PERMANENT_ALERT_FAILURES: u32 = 5;
+const PERMISSION_BACKOFF_BASE_MS: u64 = 60_000;
+const PERMISSION_BACKOFF_MAX_MS: u64 = 3_600_000;
+const MAX_CONCURRENT_TYPING_REFRESHES: usize = 16;
+const TYPING_REFRESH_ROOM_TIMEOUT: Duration = Duration::from_secs(2);
+const TYPING_CACHE_STALE_AFTER: Duration = Duration::from_secs(300);
 
 /// Transition metadata produced atomically when persisting an [`AgentEvent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +61,8 @@ pub struct NotificationCoordinator {
     store: Arc<dyn SessionStore>,
     messenger: Arc<dyn Messenger>,
     provisioner: Arc<RoomProvisioner>,
-    session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    last_typing_sent: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl NotificationCoordinator {
@@ -67,17 +76,17 @@ impl NotificationCoordinator {
             store,
             messenger,
             provisioner,
-            session_locks: Mutex::new(HashMap::new()),
+            session_locks: Arc::new(Mutex::new(HashMap::new())),
+            last_typing_sent: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     async fn acquire_session_lock(&self, storage_key: &str) -> Arc<Mutex<()>> {
-        let mut map = self.session_locks.lock().await;
-        map.retain(|_, lock| Arc::strong_count(lock) > 1);
-        Arc::clone(
-            map.entry(storage_key.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        acquire_lock_from_map(&self.session_locks, storage_key).await
+    }
+
+    async fn record_typing_state(&self, room_id: &str, typing: bool) {
+        record_typing_in_map(&self.last_typing_sent, room_id, typing).await;
     }
 
     /// Processes a persisted [`AgentEvent`] transition, draining any pending terminal alerts
@@ -126,7 +135,10 @@ impl NotificationCoordinator {
             edited_progress_message: false,
         };
 
-        let drain_error = match self.drain_pending_terminal_alerts(key, &room_id).await {
+        let drain_error = match self
+            .drain_pending_terminal_alerts(key, &room_id, event.occurred_at_ms, false)
+            .await
+        {
             Ok((sent_any_terminal, edited_terminal_progress)) => {
                 outcome.sent_terminal_alert = sent_any_terminal;
                 outcome.edited_progress_message = edited_terminal_progress;
@@ -156,11 +168,12 @@ impl NotificationCoordinator {
         let live_result: Result<(), MatrixError> = match event.kind {
             AgentEventKind::SessionStart => Ok(()),
             AgentEventKind::SessionEnd => {
-                if live_record.status == SessionState::Idle
-                    && live_record.active_turn_id.is_none()
-                    && let Err(err) = self.messenger.set_typing(&room_id, false).await
+                if live_record.status == SessionState::Idle && live_record.active_turn_id.is_none()
                 {
-                    warn!(room_id, error = %err, "failed to clear typing indicator on SessionEnd");
+                    self.record_typing_state(&room_id, false).await;
+                    if let Err(err) = self.messenger.set_typing(&room_id, false).await {
+                        warn!(room_id, error = %err, "failed to clear typing indicator on SessionEnd");
+                    }
                 }
                 Ok(())
             }
@@ -173,8 +186,11 @@ impl NotificationCoordinator {
                 {
                     Ok(())
                 } else {
-                    if let Err(err) = self.messenger.set_typing(&room_id, true).await {
-                        warn!(room_id, error = %err, "failed to set typing indicator on progress update");
+                    match self.messenger.set_typing(&room_id, true).await {
+                        Ok(()) => self.record_typing_state(&room_id, true).await,
+                        Err(err) => {
+                            warn!(room_id, error = %err, "failed to set typing indicator on progress update");
+                        }
                     }
 
                     let body = format_progress_message(
@@ -226,6 +242,7 @@ impl NotificationCoordinator {
                 {
                     Ok(())
                 } else {
+                    self.record_typing_state(&room_id, false).await;
                     if let Err(err) = self.messenger.set_typing(&room_id, false).await {
                         warn!(room_id, error = %err, "failed to clear typing before approval alert");
                     }
@@ -267,10 +284,11 @@ impl NotificationCoordinator {
             AgentEventKind::TurnCompleted
             | AgentEventKind::TurnFailed
             | AgentEventKind::TurnInterrupted => {
-                if live_record.status != SessionState::Running
-                    && let Err(err) = self.messenger.set_typing(&room_id, false).await
-                {
-                    warn!(room_id, error = %err, "failed to clear typing after terminal alert");
+                if live_record.status != SessionState::Running {
+                    self.record_typing_state(&room_id, false).await;
+                    if let Err(err) = self.messenger.set_typing(&room_id, false).await {
+                        warn!(room_id, error = %err, "failed to clear typing after terminal alert");
+                    }
                 }
                 Ok(())
             }
@@ -323,7 +341,10 @@ impl NotificationCoordinator {
                 }
             };
 
-            match self.drain_pending_terminal_alerts(&key, &room_id).await {
+            match self
+                .drain_pending_terminal_alerts(&key, &room_id, now_ms, false)
+                .await
+            {
                 Ok((sent, _)) => {
                     if sent {
                         drained_sessions += 1;
@@ -343,9 +364,13 @@ impl NotificationCoordinator {
         };
         for detached in detached_alerts {
             let key = detached.key.clone();
+            let txn_id = detached.alert.txn_id.clone();
             let session_mutex = self.acquire_session_lock(&key.storage_key()).await;
             let _guard = session_mutex.lock().await;
-            match self.drain_detached_alert(&detached, now_ms).await {
+            match self
+                .drain_detached_alert(&key, &txn_id, now_ms, false)
+                .await
+            {
                 Ok(true) => drained_sessions += 1,
                 Ok(false) => {}
                 Err(err) => {
@@ -368,33 +393,135 @@ impl NotificationCoordinator {
     /// Refreshes Matrix typing indicators for sessions currently in [`SessionState::Running`] so
     /// long-running turns remain visibly active beyond Matrix's 4-second typing timeout.
     pub async fn refresh_running_typing(&self) -> Result<usize, MatrixError> {
+        self.refresh_running_typing_due(Duration::ZERO).await
+    }
+
+    /// Refreshes Matrix typing indicators for running sessions whose last successful typing send
+    /// is at least `min_interval` old, executing rooms concurrently with bounded per-room work so
+    /// a busy session lock or slow request on one room cannot stall unrelated rooms.
+    pub async fn refresh_running_typing_due(
+        &self,
+        min_interval: Duration,
+    ) -> Result<usize, MatrixError> {
         let store = Arc::clone(&self.store);
         let sessions = tokio::task::spawn_blocking(move || store.list_sessions())
             .await
             .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
 
-        let mut refreshed = 0usize;
-        for session in sessions
+        let running_sessions: Vec<(SessionKey, String)> = sessions
             .into_iter()
-            .filter(|rec| rec.status == SessionState::Running && rec.room_id.is_some())
-        {
-            let key = session.key;
-            let session_mutex = self.acquire_session_lock(&key.storage_key()).await;
-            let _guard = session_mutex.lock().await;
-            let Some(current) = self.load_session(&key).await? else {
-                continue;
-            };
-            if current.status != SessionState::Running {
-                continue;
-            }
-            let Some(room_id) = current.room_id else {
-                continue;
-            };
-            match self.messenger.set_typing(&room_id, true).await {
-                Ok(()) => refreshed += 1,
-                Err(err) => {
-                    warn!(room_id, error = %err, "failed to refresh typing indicator for running session");
+            .filter_map(|rec| {
+                if rec.status == SessionState::Running {
+                    rec.room_id.map(|room_id| (rec.key, room_id))
+                } else {
+                    None
                 }
+            })
+            .collect();
+
+        let due_sessions: Vec<(SessionKey, String)> = {
+            let mut cache = self.last_typing_sent.lock().await;
+            cache.retain(|_, ts| ts.elapsed() < TYPING_CACHE_STALE_AFTER);
+            running_sessions
+                .into_iter()
+                .filter(|(_, room_id)| {
+                    min_interval.is_zero()
+                        || cache
+                            .get(room_id)
+                            .is_none_or(|ts| ts.elapsed() >= min_interval)
+                })
+                .collect()
+        };
+
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_TYPING_REFRESHES));
+        let mut join_set = JoinSet::new();
+
+        for (key, _) in due_sessions {
+            let store = Arc::clone(&self.store);
+            let messenger = Arc::clone(&self.messenger);
+            let session_locks = Arc::clone(&self.session_locks);
+            let last_typing_sent = Arc::clone(&self.last_typing_sent);
+            let permits = Arc::clone(&permits);
+
+            join_set.spawn(async move {
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return false;
+                };
+                let session_mutex = acquire_lock_from_map(&session_locks, &key.storage_key()).await;
+                let Ok(_guard) = session_mutex.try_lock_owned() else {
+                    return false;
+                };
+                let lookup_key = key.clone();
+                let current =
+                    match tokio::task::spawn_blocking(move || store.get_session(&lookup_key)).await
+                    {
+                        Ok(Ok(Some(rec))) => rec,
+                        Ok(Ok(None)) => return false,
+                        Ok(Err(err)) => {
+                            warn!(
+                                session = %key.storage_key(),
+                                error = %err,
+                                "failed to load session during typing refresh"
+                            );
+                            return false;
+                        }
+                        Err(err) => {
+                            warn!(
+                                session = %key.storage_key(),
+                                error = %err,
+                                "store lookup task failed during typing refresh"
+                            );
+                            return false;
+                        }
+                    };
+                if current.status != SessionState::Running {
+                    return false;
+                }
+                let Some(room_id) = current.room_id else {
+                    return false;
+                };
+                if !min_interval.is_zero() {
+                    let cache = last_typing_sent.lock().await;
+                    if cache
+                        .get(&room_id)
+                        .is_some_and(|ts| ts.elapsed() < min_interval)
+                    {
+                        return false;
+                    }
+                }
+                match timeout(
+                    TYPING_REFRESH_ROOM_TIMEOUT,
+                    messenger.set_typing(&room_id, true),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        record_typing_in_map(&last_typing_sent, &room_id, true).await;
+                        true
+                    }
+                    Ok(Err(err)) => {
+                        warn!(
+                            room_id,
+                            error = %err,
+                            "failed to refresh typing indicator for running session"
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        warn!(
+                            room_id,
+                            "timed out refreshing typing indicator for running session"
+                        );
+                        false
+                    }
+                }
+            });
+        }
+
+        let mut refreshed = 0usize;
+        while let Some(res) = join_set.join_next().await {
+            if matches!(res, Ok(true)) {
+                refreshed += 1;
             }
         }
         Ok(refreshed)
@@ -441,9 +568,10 @@ impl NotificationCoordinator {
         };
         for detached in detached_alerts {
             let key = detached.key.clone();
+            let txn_id = detached.alert.txn_id.clone();
             let session_mutex = self.acquire_session_lock(&key.storage_key()).await;
             let _guard = session_mutex.lock().await;
-            if let Err(err) = self.drain_detached_alert(&detached, now_ms).await {
+            if let Err(err) = self.drain_detached_alert(&key, &txn_id, now_ms, true).await {
                 warn!(
                     session = %key.storage_key(),
                     error = %err,
@@ -466,13 +594,19 @@ impl NotificationCoordinator {
 
     async fn drain_detached_alert(
         &self,
-        detached: &DetachedPendingAlert,
+        key: &SessionKey,
+        txn_id: &str,
         now_ms: u64,
+        ignore_backoff: bool,
     ) -> Result<bool, MatrixError> {
-        let room_id = self
-            .provisioner
-            .ensure_room_for_session(&detached.key, &detached.alert.cwd, now_ms)
-            .await?;
+        let Some(detached) = self.load_detached_alert(key, txn_id).await? else {
+            return Ok(false);
+        };
+        if !ignore_backoff && detached.alert.next_retry_at_ms > now_ms {
+            return Ok(false);
+        }
+
+        let room_id = self.ensure_room_for_detached(&detached, now_ms).await?;
 
         let final_body = format_terminal_message(
             detached.alert.state,
@@ -485,31 +619,51 @@ impl NotificationCoordinator {
             .await
         {
             Ok(_) => {
-                self.update_detached_alert(&detached.key, &detached.alert.txn_id, |_| false)
-                    .await?;
+                self.update_detached_alert(key, txn_id, |_| false).await?;
+                if let Some(existing) = self.load_session(key).await? {
+                    let _ = self
+                        .mark_terminal_alert_delivered(key, &existing, &detached.alert)
+                        .await;
+                }
                 Ok(true)
+            }
+            Err(MessengerError::PermissionDenied(msg)) => {
+                let next_attempts = detached.alert.permission_blocked_attempts.saturating_add(1);
+                let next_retry_at = now_ms.saturating_add(permission_backoff_ms(next_attempts));
+                warn!(
+                    session = %key.storage_key(),
+                    txn_id,
+                    attempts = next_attempts,
+                    next_retry_at_ms = next_retry_at,
+                    error = %msg,
+                    "detached terminal alert blocked by room permissions; retaining with backoff"
+                );
+                self.update_detached_alert(key, txn_id, move |entry| {
+                    entry.alert.permission_blocked_attempts = next_attempts;
+                    entry.alert.next_retry_at_ms = next_retry_at;
+                    true
+                })
+                .await?;
+                Err(MatrixError::Messenger(MessengerError::PermissionDenied(
+                    msg,
+                )))
             }
             Err(MessengerError::PermanentFailure(msg)) => {
                 let next_failures = detached.alert.permanent_failures.saturating_add(1);
                 if next_failures >= MAX_PERMANENT_ALERT_FAILURES {
                     error!(
-                        session = %detached.key.storage_key(),
-                        txn_id = %detached.alert.txn_id,
+                        session = %key.storage_key(),
+                        txn_id,
                         failures = next_failures,
                         error = %msg,
                         "dropping permanently unsendable detached terminal alert"
                     );
-                    self.update_detached_alert(&detached.key, &detached.alert.txn_id, |_| false)
-                        .await?;
+                    self.update_detached_alert(key, txn_id, |_| false).await?;
                 } else {
-                    self.update_detached_alert(
-                        &detached.key,
-                        &detached.alert.txn_id,
-                        move |item| {
-                            item.permanent_failures = next_failures;
-                            true
-                        },
-                    )
+                    self.update_detached_alert(key, txn_id, move |entry| {
+                        entry.alert.permanent_failures = next_failures;
+                        true
+                    })
                     .await?;
                 }
                 Err(MatrixError::Messenger(MessengerError::PermanentFailure(
@@ -520,6 +674,81 @@ impl NotificationCoordinator {
         }
     }
 
+    async fn ensure_room_for_detached(
+        &self,
+        detached: &DetachedPendingAlert,
+        now_ms: u64,
+    ) -> Result<String, MatrixError> {
+        if self.load_session(&detached.key).await?.is_some() {
+            return self
+                .provisioner
+                .ensure_room_for_session(&detached.key, &detached.alert.cwd, now_ms)
+                .await;
+        }
+
+        if let Some(ref room_id) = detached.room_id
+            && detached.space_linked
+        {
+            return Ok(room_id.clone());
+        }
+
+        let space_id = self
+            .provisioner
+            .ensure_space_for_machine(&detached.key.machine_id)
+            .await?;
+
+        let room_id = match detached.room_id.clone() {
+            Some(existing_room) => existing_room,
+            None => {
+                let created_room = self
+                    .messenger
+                    .ensure_session_room(&space_id, &detached.key, &detached.alert.cwd)
+                    .await?;
+                self.bind_detached_room(&detached.key, &created_room, false)
+                    .await?;
+                created_room
+            }
+        };
+
+        self.messenger
+            .link_room_to_space(&space_id, &room_id)
+            .await?;
+        self.bind_detached_room(&detached.key, &room_id, true)
+            .await?;
+        Ok(room_id)
+    }
+
+    async fn load_detached_alert(
+        &self,
+        key: &SessionKey,
+        txn_id: &str,
+    ) -> Result<Option<DetachedPendingAlert>, MatrixError> {
+        let store = Arc::clone(&self.store);
+        let key = key.clone();
+        let txn_id = txn_id.to_owned();
+        let all = tokio::task::spawn_blocking(move || store.list_detached_alerts())
+            .await
+            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+        Ok(all
+            .into_iter()
+            .find(|entry| entry.key == key && entry.alert.txn_id == txn_id))
+    }
+
+    async fn bind_detached_room(
+        &self,
+        key: &SessionKey,
+        room_id: &str,
+        space_linked: bool,
+    ) -> Result<(), MatrixError> {
+        let store = Arc::clone(&self.store);
+        let key = key.clone();
+        let room_id = room_id.to_owned();
+        tokio::task::spawn_blocking(move || store.bind_detached_room(&key, &room_id, space_linked))
+            .await
+            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+        Ok(())
+    }
+
     async fn update_detached_alert<F>(
         &self,
         key: &SessionKey,
@@ -527,7 +756,7 @@ impl NotificationCoordinator {
         mut update: F,
     ) -> Result<(), MatrixError>
     where
-        F: FnMut(&mut PendingTerminalAlert) -> bool + Send + 'static,
+        F: FnMut(&mut DetachedPendingAlert) -> bool + Send + 'static,
     {
         let store = Arc::clone(&self.store);
         let key = key.clone();
@@ -554,13 +783,16 @@ impl NotificationCoordinator {
             .await?;
 
         let drain_err = self
-            .drain_pending_terminal_alerts(key, &room_id)
+            .drain_pending_terminal_alerts(key, &room_id, now_ms, true)
             .await
             .err()
             .map(|(_, _, err)| err);
         let latest = self.load_session(key).await?.unwrap_or(current);
         let typing = latest.status == SessionState::Running;
         let typing_result = self.messenger.set_typing(&room_id, typing).await;
+        if typing_result.is_ok() || !typing {
+            self.record_typing_state(&room_id, typing).await;
+        }
 
         if let Some(err) = drain_err {
             return Err(err);
@@ -573,6 +805,8 @@ impl NotificationCoordinator {
         &self,
         key: &SessionKey,
         room_id: &str,
+        now_ms: u64,
+        ignore_backoff: bool,
     ) -> Result<(bool, bool), (bool, bool, MatrixError)> {
         let record = match self.load_session(key).await {
             Ok(Some(rec)) => rec,
@@ -588,6 +822,9 @@ impl NotificationCoordinator {
         let mut first_error: Option<MatrixError> = None;
 
         for alert in record.pending_terminal_alerts.clone() {
+            if !ignore_backoff && alert.next_retry_at_ms > now_ms {
+                continue;
+            }
             if let Some(progress_id) = alert.progress_event_id.as_deref() {
                 let final_kind = terminal_event_kind(alert.state);
                 let final_progress = format_progress_message(
@@ -644,6 +881,35 @@ impl NotificationCoordinator {
                         first_error = Some(err);
                     }
                 }
+                Err(MessengerError::PermissionDenied(msg)) => {
+                    let next_attempts = alert.permission_blocked_attempts.saturating_add(1);
+                    let next_retry_at = now_ms.saturating_add(permission_backoff_ms(next_attempts));
+                    warn!(
+                        session = %key.storage_key(),
+                        txn_id = %alert.txn_id,
+                        attempts = next_attempts,
+                        next_retry_at_ms = next_retry_at,
+                        error = %msg,
+                        "terminal alert blocked by room permissions; retaining with backoff"
+                    );
+                    if let Err(store_err) = self
+                        .record_permission_blocked_alert(
+                            key,
+                            &record,
+                            &alert.txn_id,
+                            next_attempts,
+                            next_retry_at,
+                        )
+                        .await
+                        && first_error.is_none()
+                    {
+                        first_error = Some(store_err);
+                    }
+                    let err = MatrixError::Messenger(MessengerError::PermissionDenied(msg));
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
                 Err(MessengerError::PermanentFailure(msg)) => {
                     let next_failures = alert.permanent_failures.saturating_add(1);
                     if next_failures >= MAX_PERMANENT_ALERT_FAILURES {
@@ -680,6 +946,28 @@ impl NotificationCoordinator {
             Some(err) => Err((sent_any, edited_any, err)),
             None => Ok((sent_any, edited_any)),
         }
+    }
+
+    async fn record_permission_blocked_alert(
+        &self,
+        key: &SessionKey,
+        fallback: &SessionRecord,
+        txn_id: &str,
+        attempts: u32,
+        next_retry_at_ms: u64,
+    ) -> Result<(), MatrixError> {
+        let txn_id = txn_id.to_owned();
+        self.mutate_session(key, fallback, move |rec| {
+            if let Some(item) = rec
+                .pending_terminal_alerts
+                .iter_mut()
+                .find(|a| a.txn_id == txn_id)
+            {
+                item.permission_blocked_attempts = attempts;
+                item.next_retry_at_ms = next_retry_at_ms;
+            }
+        })
+        .await
     }
 
     async fn record_permanent_alert_failure(
@@ -834,6 +1122,38 @@ fn terminal_event_kind(state: SessionState) -> AgentEventKind {
         SessionState::Interrupted => AgentEventKind::TurnInterrupted,
         _ => AgentEventKind::TurnCompleted,
     }
+}
+
+async fn acquire_lock_from_map(
+    locks: &Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    storage_key: &str,
+) -> Arc<Mutex<()>> {
+    let mut map = locks.lock().await;
+    map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    Arc::clone(
+        map.entry(storage_key.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
+async fn record_typing_in_map(
+    cache: &Mutex<HashMap<String, Instant>>,
+    room_id: &str,
+    typing: bool,
+) {
+    let mut map = cache.lock().await;
+    if typing {
+        map.insert(room_id.to_owned(), Instant::now());
+    } else {
+        map.remove(room_id);
+    }
+}
+
+fn permission_backoff_ms(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(6);
+    PERMISSION_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(PERMISSION_BACKOFF_MAX_MS)
 }
 
 fn project_label(cwd: &str) -> &str {

@@ -128,9 +128,16 @@ pub struct PendingTerminalAlert {
     /// Optional tool name carried by the terminal event.
     #[serde(default)]
     pub tool_name: Option<String>,
-    /// Number of permanent (non-disconnect) send failures observed for this alert.
+    /// Number of permanent (non-recoverable payload/protocol) send failures observed for this alert.
     #[serde(default)]
     pub permanent_failures: u32,
+    /// Number of permission-blocked (`M_FORBIDDEN`) attempts observed for this alert.
+    #[serde(default)]
+    pub permission_blocked_attempts: u32,
+    /// Earliest Unix epoch millisecond at which periodic retry may re-attempt a backed-off alert
+    /// (`0` means immediately eligible).
+    #[serde(default)]
+    pub next_retry_at_ms: u64,
 }
 
 /// Lightweight projection of [`SessionRecord`] returned in [`crate::ipc::IpcResponse::Status`],
