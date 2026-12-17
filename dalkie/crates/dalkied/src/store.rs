@@ -274,7 +274,7 @@ impl JsonSessionStore {
                     });
                 }
             }
-            for record in parsed.sessions.values() {
+            for record in parsed.sessions.values_mut() {
                 let owner = record.key.storage_key();
                 if let Some(room_id) = record.room_id.as_deref() {
                     if let Some(prev) = seen_rooms.insert(room_id.to_owned(), owner.clone())
@@ -285,7 +285,7 @@ impl JsonSessionStore {
                             reason: format!("duplicate room_id `{room_id}` across sessions"),
                         });
                     }
-                    parsed
+                    let binding = parsed
                         .session_rooms
                         .entry(owner)
                         .and_modify(|existing| {
@@ -297,6 +297,9 @@ impl JsonSessionStore {
                             room_id: room_id.to_owned(),
                             space_linked: record.space_linked,
                         });
+                    if binding.room_id == room_id {
+                        record.space_linked = binding.space_linked;
+                    }
                 }
             }
             parsed.max_turn_generation = compute_max_turn_generation(&parsed);
@@ -481,7 +484,7 @@ impl SessionStore for JsonSessionStore {
             .fold(candidate.turn_generation, u64::max);
         guard.max_turn_generation = guard.max_turn_generation.max(candidate_max_gen);
         if let Some(ref room_id) = candidate.room_id {
-            guard
+            let binding = guard
                 .session_rooms
                 .entry(storage_key.clone())
                 .and_modify(|binding| {
@@ -496,6 +499,7 @@ impl SessionStore for JsonSessionStore {
                     room_id: room_id.clone(),
                     space_linked: candidate.space_linked,
                 });
+            candidate.space_linked = binding.space_linked;
         }
         guard.sessions.insert(storage_key, candidate.clone());
 
