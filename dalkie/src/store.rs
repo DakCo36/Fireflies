@@ -1,0 +1,473 @@
+//! Persistent session mapping and event-idempotency store for the Dalkie daemon.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::domain::{SessionKey, SessionRecord};
+
+const STORE_SCHEMA_VERSION: u32 = 1;
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Errors returned by [`SessionStore`] operations.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// Filesystem I/O failure while loading or persisting store state.
+    #[error("store I/O error at `{path}`: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// Store file exists but contains invalid JSON or an unsupported schema version.
+    #[error("corrupted store at `{path}`: {reason}")]
+    Corrupted { path: PathBuf, reason: String },
+
+    /// Attempted to map a Matrix Room ID already bound to a different session.
+    #[error("room `{room_id}` is already bound to session `{existing_key}`")]
+    RoomConflict {
+        room_id: String,
+        existing_key: String,
+    },
+
+    /// Validation failed for a store input.
+    #[error("invalid store input: {0}")]
+    InvalidInput(&'static str),
+
+    /// Internal store lock was poisoned by a panic.
+    #[error("session store mutex poisoned")]
+    LockPoisoned,
+}
+
+/// Abstract persistence boundary for session mappings, machine Spaces, and processed event IDs.
+pub trait SessionStore: Send + Sync {
+    /// Inserts or updates a session record while preserving one-to-one Room uniqueness.
+    fn upsert_session(&self, record: SessionRecord) -> Result<(), StoreError>;
+
+    /// Looks up a session record by its composite `(machine_id, agent, session_id)` key.
+    fn get_session(&self, key: &SessionKey) -> Result<Option<SessionRecord>, StoreError>;
+
+    /// Looks up the session bound to a specific Matrix Room ID.
+    fn find_by_room(&self, room_id: &str) -> Result<Option<SessionRecord>, StoreError>;
+
+    /// Returns all persisted session records ordered deterministically by key.
+    fn list_sessions(&self) -> Result<Vec<SessionRecord>, StoreError>;
+
+    /// Persists the Matrix Space ID associated with a machine identifier.
+    fn set_machine_space(&self, machine_id: &str, space_id: &str) -> Result<(), StoreError>;
+
+    /// Returns the Matrix Space ID associated with a machine identifier, if known.
+    fn get_machine_space(&self, machine_id: &str) -> Result<Option<String>, StoreError>;
+
+    /// Records a Matrix event ID as processed.
+    ///
+    /// Returns `Ok(true)` if the event ID was newly recorded, or `Ok(false)` if it was already
+    /// recorded previously.
+    fn record_processed_event(&self, event_id: &str, timestamp_ms: u64)
+    -> Result<bool, StoreError>;
+
+    /// Checks whether a Matrix event ID has already been processed.
+    fn has_processed_event(&self, event_id: &str) -> Result<bool, StoreError>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProcessedEventEntry {
+    event_id: String,
+    timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedState {
+    schema_version: u32,
+    #[serde(default)]
+    machine_spaces: BTreeMap<String, String>,
+    #[serde(default)]
+    sessions: BTreeMap<String, SessionRecord>,
+    #[serde(default)]
+    processed_events: VecDeque<ProcessedEventEntry>,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            schema_version: STORE_SCHEMA_VERSION,
+            machine_spaces: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            processed_events: VecDeque::new(),
+        }
+    }
+}
+
+/// Single-writer JSON file implementation of [`SessionStore`] using atomic rename writes.
+pub struct JsonSessionStore {
+    path: PathBuf,
+    max_processed_events: usize,
+    state: Mutex<PersistedState>,
+}
+
+impl JsonSessionStore {
+    /// Opens an existing JSON store file or initializes an empty in-memory store bound to `path`.
+    ///
+    /// Fails fast if `path` exists with corrupted JSON or an unsupported schema version.
+    pub fn open(path: impl Into<PathBuf>, max_processed_events: usize) -> Result<Self, StoreError> {
+        if max_processed_events == 0 {
+            return Err(StoreError::InvalidInput(
+                "max_processed_events must be greater than 0",
+            ));
+        }
+        let path = path.into();
+        let state = if path.exists() {
+            let raw = fs::read_to_string(&path).map_err(|source| StoreError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            let parsed: PersistedState =
+                serde_json::from_str(&raw).map_err(|err| StoreError::Corrupted {
+                    path: path.clone(),
+                    reason: err.to_string(),
+                })?;
+            if parsed.schema_version != STORE_SCHEMA_VERSION {
+                return Err(StoreError::Corrupted {
+                    path: path.clone(),
+                    reason: format!(
+                        "unsupported schema_version {} (expected {})",
+                        parsed.schema_version, STORE_SCHEMA_VERSION
+                    ),
+                });
+            }
+            let mut seen_rooms = std::collections::HashSet::new();
+            for record in parsed.sessions.values() {
+                if let Some(room_id) = record.room_id.as_deref()
+                    && !seen_rooms.insert(room_id)
+                {
+                    return Err(StoreError::Corrupted {
+                        path: path.clone(),
+                        reason: format!("duplicate room_id `{room_id}` across sessions"),
+                    });
+                }
+            }
+            parsed
+        } else {
+            PersistedState::default()
+        };
+
+        Ok(Self {
+            path,
+            max_processed_events,
+            state: Mutex::new(state),
+        })
+    }
+
+    /// Returns the filesystem path backing this store.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn persist(&self, state: &PersistedState) -> Result<(), StoreError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+
+        let serialized = serde_json::to_vec_pretty(state).map_err(|err| StoreError::Corrupted {
+            path: self.path.clone(),
+            reason: err.to_string(),
+        })?;
+
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.json");
+        let tmp_path = parent.join(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+
+        let write_result = (|| -> io::Result<()> {
+            let mut file = create_private_file(&tmp_path)?;
+            file.write_all(&serialized)?;
+            file.sync_all()?;
+            fs::rename(&tmp_path, &self.path)?;
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+
+        if let Err(source) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StoreError::Io {
+                path: self.path.clone(),
+                source,
+            });
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+impl SessionStore for JsonSessionStore {
+    fn upsert_session(&self, record: SessionRecord) -> Result<(), StoreError> {
+        if record.key.machine_id.trim().is_empty() || record.key.session_id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "session key machine_id and session_id must not be empty",
+            ));
+        }
+
+        let mut guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let storage_key = record.key.storage_key();
+
+        if let Some(room_id) = record.room_id.as_deref() {
+            if room_id.trim().is_empty() {
+                return Err(StoreError::InvalidInput("room_id must not be empty"));
+            }
+            if let Some((existing_key, _)) = guard.sessions.iter().find(|(k, existing)| {
+                *k != &storage_key && existing.room_id.as_deref() == Some(room_id)
+            }) {
+                return Err(StoreError::RoomConflict {
+                    room_id: room_id.to_owned(),
+                    existing_key: existing_key.clone(),
+                });
+            }
+        }
+
+        let previous = guard.sessions.insert(storage_key.clone(), record);
+        if let Err(err) = self.persist(&guard) {
+            match previous {
+                Some(old) => {
+                    guard.sessions.insert(storage_key, old);
+                }
+                None => {
+                    guard.sessions.remove(&storage_key);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn get_session(&self, key: &SessionKey) -> Result<Option<SessionRecord>, StoreError> {
+        let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(guard.sessions.get(&key.storage_key()).cloned())
+    }
+
+    fn find_by_room(&self, room_id: &str) -> Result<Option<SessionRecord>, StoreError> {
+        let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(guard
+            .sessions
+            .values()
+            .find(|record| record.room_id.as_deref() == Some(room_id))
+            .cloned())
+    }
+
+    fn list_sessions(&self) -> Result<Vec<SessionRecord>, StoreError> {
+        let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(guard.sessions.values().cloned().collect())
+    }
+
+    fn set_machine_space(&self, machine_id: &str, space_id: &str) -> Result<(), StoreError> {
+        if machine_id.trim().is_empty() || space_id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "machine_id and space_id must not be empty",
+            ));
+        }
+        let mut guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let previous = guard
+            .machine_spaces
+            .insert(machine_id.to_owned(), space_id.to_owned());
+        if let Err(err) = self.persist(&guard) {
+            match previous {
+                Some(old) => {
+                    guard.machine_spaces.insert(machine_id.to_owned(), old);
+                }
+                None => {
+                    guard.machine_spaces.remove(machine_id);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn get_machine_space(&self, machine_id: &str) -> Result<Option<String>, StoreError> {
+        let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(guard.machine_spaces.get(machine_id).cloned())
+    }
+
+    fn record_processed_event(
+        &self,
+        event_id: &str,
+        timestamp_ms: u64,
+    ) -> Result<bool, StoreError> {
+        if event_id.trim().is_empty() {
+            return Err(StoreError::InvalidInput("event_id must not be empty"));
+        }
+        let mut guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        if guard
+            .processed_events
+            .iter()
+            .any(|entry| entry.event_id == event_id)
+        {
+            return Ok(false);
+        }
+
+        let backup = guard.processed_events.clone();
+        guard.processed_events.push_back(ProcessedEventEntry {
+            event_id: event_id.to_owned(),
+            timestamp_ms,
+        });
+        while guard.processed_events.len() > self.max_processed_events {
+            guard.processed_events.pop_front();
+        }
+        if let Err(err) = self.persist(&guard) {
+            guard.processed_events = backup;
+            return Err(err);
+        }
+        Ok(true)
+    }
+
+    fn has_processed_event(&self, event_id: &str) -> Result<bool, StoreError> {
+        let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(guard
+            .processed_events
+            .iter()
+            .any(|entry| entry.event_id == event_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::domain::{AgentKind, SessionState};
+
+    fn sample_record(machine: &str, session: &str, room: Option<&str>) -> SessionRecord {
+        SessionRecord {
+            key: SessionKey::new(machine, AgentKind::Codex, session),
+            cwd: "/Users/dev/app".to_owned(),
+            room_id: room.map(ToOwned::to_owned),
+            status: SessionState::Running,
+            active_turn_id: Some("turn-1".to_owned()),
+            progress_event_id: None,
+            last_completed_turn_id: None,
+            updated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn persists_and_restores_sessions_spaces_and_events_across_restart() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+
+        {
+            let store = JsonSessionStore::open(&path, 10).expect("open new store");
+            store
+                .set_machine_space("laptop", "!space-laptop:example.com")
+                .expect("set space");
+            store
+                .upsert_session(sample_record(
+                    "laptop",
+                    "sess-1",
+                    Some("!room-1:example.com"),
+                ))
+                .expect("upsert session");
+            assert!(
+                store
+                    .record_processed_event("$ev1", 100)
+                    .expect("record event")
+            );
+            assert!(
+                !store
+                    .record_processed_event("$ev1", 101)
+                    .expect("duplicate event")
+            );
+        }
+
+        let reopened = JsonSessionStore::open(&path, 10).expect("reopen store");
+        assert_eq!(
+            reopened
+                .get_machine_space("laptop")
+                .expect("get space")
+                .as_deref(),
+            Some("!space-laptop:example.com")
+        );
+        let key = SessionKey::new("laptop", AgentKind::Codex, "sess-1");
+        let record = reopened
+            .get_session(&key)
+            .expect("get session")
+            .expect("session exists");
+        assert_eq!(record.room_id.as_deref(), Some("!room-1:example.com"));
+        assert_eq!(
+            reopened
+                .find_by_room("!room-1:example.com")
+                .expect("find by room"),
+            Some(record)
+        );
+        assert!(reopened.has_processed_event("$ev1").expect("has event"));
+    }
+
+    #[test]
+    fn rejects_room_conflict_between_different_sessions() {
+        let dir = tempdir().expect("tempdir");
+        let store = JsonSessionStore::open(dir.path().join("state.json"), 10).expect("open store");
+        store
+            .upsert_session(sample_record("laptop", "sess-1", Some("!room-shared:ex")))
+            .expect("first session");
+        let err = store
+            .upsert_session(sample_record("laptop", "sess-2", Some("!room-shared:ex")))
+            .expect_err("room conflict must fail");
+        assert!(matches!(err, StoreError::RoomConflict { .. }));
+    }
+
+    #[test]
+    fn evicts_oldest_processed_events_beyond_capacity() {
+        let dir = tempdir().expect("tempdir");
+        let store = JsonSessionStore::open(dir.path().join("state.json"), 2).expect("open store");
+        assert!(store.record_processed_event("$ev1", 1).expect("ev1"));
+        assert!(store.record_processed_event("$ev2", 2).expect("ev2"));
+        assert!(store.record_processed_event("$ev3", 3).expect("ev3"));
+
+        assert!(!store.has_processed_event("$ev1").expect("ev1 evicted"));
+        assert!(store.has_processed_event("$ev2").expect("ev2 kept"));
+        assert!(store.has_processed_event("$ev3").expect("ev3 kept"));
+    }
+
+    #[test]
+    fn rejects_corrupted_store_file_instead_of_overwriting() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        fs::write(&path, "{not valid json").expect("write corrupt file");
+        assert!(matches!(
+            JsonSessionStore::open(&path, 10),
+            Err(StoreError::Corrupted { .. })
+        ));
+    }
+}
