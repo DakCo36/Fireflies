@@ -171,7 +171,7 @@ impl From<&SessionRecord> for SessionStatusSummary {
             room_id: record.room_id.clone(),
             space_linked: record.space_linked,
             status: record.status,
-            active_turn_id: if record.active_turn_explicit {
+            active_turn_id: if record.is_active_turn_explicit() {
                 record.active_turn_id.clone()
             } else {
                 None
@@ -202,9 +202,10 @@ pub struct SessionRecord {
     /// Currently active turn identifier, if a turn is in progress.
     #[serde(default)]
     pub active_turn_id: Option<String>,
-    /// Whether `active_turn_id` came explicitly from the agent (vs. locally generated for ID-less turns).
-    #[serde(default)]
-    pub active_turn_explicit: bool,
+    /// Whether `active_turn_id` came explicitly from the agent (`None` on legacy stores implies
+    /// explicit whenever `active_turn_id` is non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_explicit: Option<bool>,
     /// Timestamp (Unix ms) when the currently active turn began.
     #[serde(default)]
     pub active_turn_started_at_ms: u64,
@@ -231,6 +232,20 @@ pub struct SessionRecord {
     pub pending_terminal_alerts: Vec<PendingTerminalAlert>,
     /// Last update timestamp in Unix epoch milliseconds.
     pub updated_at_ms: u64,
+}
+
+impl SessionRecord {
+    /// Returns whether [`Self::active_turn_id`] represents an explicit agent-supplied turn ID.
+    ///
+    /// Legacy records persisted before `active_turn_explicit` existed deserialize as `None` and
+    /// preserve explicit semantics whenever `active_turn_id` is non-empty.
+    pub fn is_active_turn_explicit(&self) -> bool {
+        self.active_turn_explicit.unwrap_or_else(|| {
+            self.active_turn_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+        })
+    }
 }
 
 /// Normalized lifecycle event kind emitted by an agent adapter.

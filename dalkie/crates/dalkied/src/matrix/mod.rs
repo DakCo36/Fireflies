@@ -369,7 +369,7 @@ impl RoomProvisioner {
                 space_linked,
                 status: SessionState::Idle,
                 active_turn_id: None,
-                active_turn_explicit: false,
+                active_turn_explicit: None,
                 active_turn_started_at_ms: 0,
                 turn_generation: 0,
                 event_revision: 0,
@@ -696,15 +696,15 @@ impl Messenger for MatrixMessenger {
     ) -> BoxFuture<'a, Result<String, MessengerError>> {
         Box::pin(async move {
             let parsed_id = RoomId::parse(room_id)
-                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+                .map_err(|err| MessengerError::PermanentFailure(err.to_string()))?;
             let room = self.client.get_room(&parsed_id).ok_or_else(|| {
-                MessengerError::OperationFailed(format!("room not found: {room_id}"))
+                MessengerError::OperationFailed(format!("room not found locally: {room_id}"))
             })?;
             let response = room
                 .send(RoomMessageEventContent::text_plain(body))
                 .with_transaction_id(OwnedTransactionId::from(txn_id))
                 .await
-                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+                .map_err(classify_matrix_send_error)?;
             Ok(response.response.event_id.to_string())
         })
     }
@@ -730,5 +730,23 @@ impl Messenger for MatrixMessenger {
                 .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
             Ok(())
         })
+    }
+}
+
+fn classify_matrix_send_error(err: matrix_sdk::Error) -> MessengerError {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+
+    match err.client_api_error_kind() {
+        Some(
+            ErrorKind::TooLarge
+            | ErrorKind::Forbidden
+            | ErrorKind::BadJson
+            | ErrorKind::NotJson
+            | ErrorKind::InvalidParam
+            | ErrorKind::Unrecognized
+            | ErrorKind::UnsupportedRoomVersion
+            | ErrorKind::NotFound,
+        ) => MessengerError::PermanentFailure(err.to_string()),
+        _ => MessengerError::OperationFailed(err.to_string()),
     }
 }

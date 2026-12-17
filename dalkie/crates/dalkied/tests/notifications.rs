@@ -610,3 +610,124 @@ async fn bounds_oversized_summaries_distinguishes_explicit_gen_id_and_retries_wi
     assert!(final_msg.body.len() < 20 * 1024);
     assert!(final_msg.body.contains("(truncated)"));
 }
+
+#[tokio::test]
+async fn legacy_store_preserves_explicit_turn_id_and_daemon_schedules_retry_and_typing_refresh() {
+    use dalkied::daemon::run_daemon_with_intervals;
+    use std::fs;
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    let dir = tempdir().expect("tempdir");
+    let store_path = dir.path().join("legacy-state.json");
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "machine_spaces": {},
+        "sessions": {
+            "laptop::codex::legacy-sess": {
+                "key": { "machine_id": "laptop", "agent": "codex", "session_id": "legacy-sess" },
+                "cwd": "/Users/dev/legacy",
+                "room_id": "!room-legacy:fake.local",
+                "space_linked": true,
+                "status": "running",
+                "active_turn_id": "turn-legacy-1",
+                "progress_event_id": null,
+                "last_completed_turn_id": null,
+                "updated_at_ms": 100
+            }
+        },
+        "processed_events": []
+    }"#;
+    fs::write(&store_path, legacy_json).expect("write legacy store");
+
+    let store = Arc::new(JsonSessionStore::open(&store_path, 64).expect("reopen legacy store"));
+    let messenger = Arc::new(FakeMessenger::new(vec!["@wonjae:example.com".to_owned()]));
+    let mut config = Config::default_for_host();
+    config.machine_id = "laptop".to_owned();
+    config.socket_path = dir.path().join("daemon.sock");
+    config.store_path = store_path;
+
+    let core = Arc::new(
+        DaemonCore::with_adapters(
+            config,
+            Arc::clone(&store) as _,
+            Arc::new(AdapterRegistry::new()),
+        )
+        .with_messenger(Arc::clone(&messenger) as _),
+    );
+
+    let wrong = core
+        .process_event_sync(event(
+            "legacy-sess",
+            AgentEventKind::TurnCompleted,
+            Some("wrong-turn"),
+            None,
+            Some("must be rejected"),
+            200,
+        ))
+        .await
+        .expect("wrong completion ignored")
+        .expect("outcome");
+    assert!(!wrong.sent_terminal_alert);
+
+    let key = SessionKey::new("laptop", AgentKind::Codex, "legacy-sess");
+    let still_running = store.get_session(&key).expect("get").expect("exists");
+    assert_eq!(
+        still_running.active_turn_id.as_deref(),
+        Some("turn-legacy-1")
+    );
+    assert!(still_running.pending_terminal_alerts.is_empty());
+
+    let (tx, rx) = watch::channel(false);
+    let daemon_handle = tokio::spawn(run_daemon_with_intervals(
+        Arc::clone(&core),
+        rx,
+        Duration::from_millis(40),
+        Duration::from_millis(40),
+    ));
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        messenger
+            .typing_history()
+            .iter()
+            .filter(|(room, typing)| room == "!room-legacy:fake.local" && *typing)
+            .count()
+            >= 2,
+        "daemon must periodically refresh typing while turn is still running"
+    );
+
+    messenger.set_disconnected(true);
+    assert!(
+        core.process_event_sync(event(
+            "legacy-sess",
+            AgentEventKind::TurnCompleted,
+            Some("turn-legacy-1"),
+            None,
+            Some("legacy turn completed"),
+            300,
+        ))
+        .await
+        .is_err()
+    );
+
+    messenger.set_disconnected(false);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let delivered: Vec<_> = messenger
+        .messages()
+        .into_iter()
+        .filter(|m| m.replaces_event_id.is_none() && m.body.contains("legacy turn completed"))
+        .collect();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "run_daemon scheduled retry loop must drain pending alert without any new hook"
+    );
+
+    let _ = tx.send(true);
+    daemon_handle
+        .await
+        .expect("join daemon")
+        .expect("clean shutdown");
+}

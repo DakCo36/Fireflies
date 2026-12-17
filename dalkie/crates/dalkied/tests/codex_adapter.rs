@@ -68,7 +68,7 @@ fn discovers_offline_codex_sessions_and_reconciles_without_clobbering_room_id() 
             space_linked: true,
             status: SessionState::Running,
             active_turn_id: Some("turn-7".to_owned()),
-            active_turn_explicit: true,
+            active_turn_explicit: Some(true),
             active_turn_started_at_ms: 1,
             turn_generation: 1,
             event_revision: 1,

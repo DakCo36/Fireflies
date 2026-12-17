@@ -76,7 +76,12 @@ pub enum MessengerError {
     #[error("messenger not connected: {0}")]
     Disconnected(String),
 
-    /// Creating a Space/Room or sending an event failed.
+    /// Homeserver permanently rejected the request (`M_TOO_LARGE`, `M_FORBIDDEN`, malformed
+    /// identifiers/content, etc.). Retrying the identical payload will not succeed.
+    #[error("permanent messenger failure: {0}")]
+    PermanentFailure(String),
+
+    /// Transport, server, or ambiguous operational error eligible for retry.
     #[error("messenger operation failed: {0}")]
     OperationFailed(String),
 }

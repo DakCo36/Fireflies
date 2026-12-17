@@ -10,10 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use dalkie_core::domain::{SessionKey, SessionRecord, SessionState};
+use dalkie_core::domain::{PendingTerminalAlert, SessionKey, SessionRecord, SessionState};
 
 const STORE_SCHEMA_VERSION: u32 = 1;
 const MAX_RETAINED_SESSIONS: usize = 256;
+const MAX_DETACHED_PENDING_ALERTS: usize = 512;
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned by [`SessionStore`] operations.
@@ -55,6 +56,16 @@ pub enum StoreError {
     LockPoisoned,
 }
 
+/// Undelivered terminal alert preserved independently when its unbound completed session record
+/// is evicted to admit a newer local session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedPendingAlert {
+    /// Original session identifier used to provision or look up the target Matrix Room.
+    pub key: SessionKey,
+    /// Pending terminal alert payload and stable idempotent Matrix transaction ID.
+    pub alert: PendingTerminalAlert,
+}
+
 /// Abstract persistence boundary for session mappings, machine Spaces, and processed event IDs.
 pub trait SessionStore: Send + Sync {
     /// Inserts or updates a session record while preserving one-to-one Room uniqueness.
@@ -93,6 +104,24 @@ pub trait SessionStore: Send + Sync {
 
     /// Checks whether a Matrix event ID has already been processed.
     fn has_processed_event(&self, event_id: &str) -> Result<bool, StoreError>;
+
+    /// Lists undelivered terminal alerts detached from evicted unbound sessions.
+    fn list_detached_alerts(&self) -> Result<Vec<DetachedPendingAlert>, StoreError> {
+        Ok(Vec::new())
+    }
+
+    /// Updates or removes a detached terminal alert identified by `(key, txn_id)`.
+    ///
+    /// Returning `false` from `update` removes the alert from the detached outbox.
+    fn update_detached_alert(
+        &self,
+        key: &SessionKey,
+        txn_id: &str,
+        update: &mut dyn FnMut(&mut PendingTerminalAlert) -> bool,
+    ) -> Result<(), StoreError> {
+        let _ = (key, txn_id, update);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +138,8 @@ struct PersistedState {
     #[serde(default)]
     sessions: BTreeMap<String, SessionRecord>,
     #[serde(default)]
+    detached_alerts: Vec<DetachedPendingAlert>,
+    #[serde(default)]
     processed_events: VecDeque<ProcessedEventEntry>,
 }
 
@@ -118,6 +149,7 @@ impl Default for PersistedState {
             schema_version: STORE_SCHEMA_VERSION,
             machine_spaces: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            detached_alerts: Vec::new(),
             processed_events: VecDeque::new(),
         }
     }
@@ -302,18 +334,24 @@ impl SessionStore for JsonSessionStore {
             }
         }
 
-        let backup = guard.sessions.clone();
+        let backup_sessions = guard.sessions.clone();
+        let backup_detached = guard.detached_alerts.clone();
         let is_new_session = !guard.sessions.contains_key(&storage_key);
-        if is_new_session
-            && guard.sessions.len() >= MAX_RETAINED_SESSIONS
-            && !evict_one_inactive_session(&mut guard.sessions, &storage_key)
-        {
-            return Err(StoreError::CapacityExceeded(MAX_RETAINED_SESSIONS));
+        if is_new_session && guard.sessions.len() >= MAX_RETAINED_SESSIONS {
+            let state = &mut *guard;
+            if !evict_one_inactive_session(
+                &mut state.sessions,
+                &mut state.detached_alerts,
+                &storage_key,
+            ) {
+                return Err(StoreError::CapacityExceeded(MAX_RETAINED_SESSIONS));
+            }
         }
         guard.sessions.insert(storage_key, candidate.clone());
 
         if let Err(err) = self.persist(&guard) {
-            guard.sessions = backup;
+            guard.sessions = backup_sessions;
+            guard.detached_alerts = backup_detached;
             return Err(err);
         }
         Ok(candidate)
@@ -406,6 +444,35 @@ impl SessionStore for JsonSessionStore {
             .iter()
             .any(|entry| entry.event_id == event_id))
     }
+
+    fn list_detached_alerts(&self) -> Result<Vec<DetachedPendingAlert>, StoreError> {
+        let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(guard.detached_alerts.clone())
+    }
+
+    fn update_detached_alert(
+        &self,
+        key: &SessionKey,
+        txn_id: &str,
+        update: &mut dyn FnMut(&mut PendingTerminalAlert) -> bool,
+    ) -> Result<(), StoreError> {
+        let mut guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let backup = guard.detached_alerts.clone();
+        let mut changed = false;
+        guard.detached_alerts.retain_mut(|entry| {
+            if entry.key == *key && entry.alert.txn_id == txn_id {
+                changed = true;
+                update(&mut entry.alert)
+            } else {
+                true
+            }
+        });
+        if changed && let Err(err) = self.persist(&guard) {
+            guard.detached_alerts = backup;
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 fn acquire_store_lock(store_path: &Path) -> Result<File, StoreError> {
@@ -464,6 +531,7 @@ fn open_lock_file(path: &Path) -> io::Result<File> {
 
 fn evict_one_inactive_session(
     sessions: &mut BTreeMap<String, SessionRecord>,
+    detached_alerts: &mut Vec<DetachedPendingAlert>,
     protected_key: &str,
 ) -> bool {
     let victim = sessions
@@ -471,17 +539,37 @@ fn evict_one_inactive_session(
         .filter(|(k, record)| {
             k.as_str() != protected_key
                 && record.room_id.is_none()
-                && record.pending_terminal_alerts.is_empty()
                 && !matches!(
                     record.status,
                     SessionState::Running | SessionState::WaitingApproval
                 )
         })
-        .min_by_key(|(k, record)| (record.updated_at_ms, k.as_str()))
+        .min_by_key(|(k, record)| {
+            (
+                !record.pending_terminal_alerts.is_empty(),
+                record.updated_at_ms,
+                k.as_str(),
+            )
+        })
         .map(|(k, _)| k.clone());
 
-    if let Some(key) = victim {
-        sessions.remove(&key);
+    if let Some(key) = victim
+        && let Some(evicted) = sessions.remove(&key)
+    {
+        for alert in evicted.pending_terminal_alerts {
+            if !detached_alerts.iter().any(|existing| {
+                existing.key == evicted.key && existing.alert.txn_id == alert.txn_id
+            }) {
+                detached_alerts.push(DetachedPendingAlert {
+                    key: evicted.key.clone(),
+                    alert,
+                });
+                if detached_alerts.len() > MAX_DETACHED_PENDING_ALERTS {
+                    let excess = detached_alerts.len() - MAX_DETACHED_PENDING_ALERTS;
+                    detached_alerts.drain(0..excess);
+                }
+            }
+        }
         true
     } else {
         false
@@ -503,7 +591,7 @@ mod tests {
             space_linked: room.is_some(),
             status: SessionState::Running,
             active_turn_id: Some("turn-1".to_owned()),
-            active_turn_explicit: true,
+            active_turn_explicit: Some(true),
             active_turn_started_at_ms: 1_700_000_000_000,
             turn_generation: 1,
             event_revision: 1,
@@ -736,7 +824,7 @@ mod tests {
                 .get_session(&SessionKey::new("laptop", AgentKind::Codex, "active-2"))
                 .expect("lookup pending-alert")
                 .is_some(),
-            "session with pending terminal alert must never be evicted"
+            "alert-free unbound record is evicted before pending-alert record"
         );
         assert!(
             store
@@ -754,5 +842,44 @@ mod tests {
                 .expect("lookup evicted")
                 .is_none()
         );
+
+        let mut second_new = sample_record("laptop", "admitted-evicting-idle", None);
+        second_new.status = SessionState::Running;
+        second_new.updated_at_ms = 20;
+        store
+            .upsert_session(second_new)
+            .expect("evicts alert-free accepted-low-ts before pending-alert active-2");
+        assert!(
+            store
+                .get_session(&SessionKey::new(
+                    "laptop",
+                    AgentKind::Codex,
+                    "accepted-low-ts"
+                ))
+                .expect("lookup evicted idle")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_session(&SessionKey::new("laptop", AgentKind::Codex, "active-2"))
+                .expect("lookup pending-alert still present")
+                .is_some()
+        );
+
+        let mut third_new = sample_record("laptop", "admitted-evicting-pending", None);
+        third_new.status = SessionState::Running;
+        third_new.updated_at_ms = 30;
+        store.upsert_session(third_new).expect(
+            "unbound completed session with pending alert must remain evictable at capacity",
+        );
+        assert!(
+            store
+                .get_session(&SessionKey::new("laptop", AgentKind::Codex, "active-2"))
+                .expect("lookup evicted pending session")
+                .is_none()
+        );
+        let detached = store.list_detached_alerts().expect("list detached");
+        assert_eq!(detached.len(), 1);
+        assert_eq!(detached[0].alert.txn_id, "txn-keep-me");
     }
 }

@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use tracing::{error, warn};
 
 use crate::matrix::{MatrixError, RoomProvisioner};
-use crate::store::SessionStore;
+use crate::store::{DetachedPendingAlert, SessionStore};
 
 const MAX_NOTIFIED_TURNS: usize = 64;
 /// Maximum summary payload retained in a terminal Matrix message (16 KiB leaves headroom
@@ -335,6 +335,25 @@ impl NotificationCoordinator {
             }
         }
 
+        let detached_alerts = {
+            let store = Arc::clone(&self.store);
+            tokio::task::spawn_blocking(move || store.list_detached_alerts())
+                .await
+                .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??
+        };
+        for detached in detached_alerts {
+            let key = detached.key.clone();
+            let session_mutex = self.acquire_session_lock(&key.storage_key()).await;
+            let _guard = session_mutex.lock().await;
+            match self.drain_detached_alert(&detached, now_ms).await {
+                Ok(true) => drained_sessions += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    errors.push(format!("{}: {err}", key.storage_key()));
+                }
+            }
+        }
+
         if errors.is_empty() {
             Ok(drained_sessions)
         } else {
@@ -344,6 +363,41 @@ impl NotificationCoordinator {
                 errors.join("; ")
             )))
         }
+    }
+
+    /// Refreshes Matrix typing indicators for sessions currently in [`SessionState::Running`] so
+    /// long-running turns remain visibly active beyond Matrix's 4-second typing timeout.
+    pub async fn refresh_running_typing(&self) -> Result<usize, MatrixError> {
+        let store = Arc::clone(&self.store);
+        let sessions = tokio::task::spawn_blocking(move || store.list_sessions())
+            .await
+            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+
+        let mut refreshed = 0usize;
+        for session in sessions
+            .into_iter()
+            .filter(|rec| rec.status == SessionState::Running && rec.room_id.is_some())
+        {
+            let key = session.key;
+            let session_mutex = self.acquire_session_lock(&key.storage_key()).await;
+            let _guard = session_mutex.lock().await;
+            let Some(current) = self.load_session(&key).await? else {
+                continue;
+            };
+            if current.status != SessionState::Running {
+                continue;
+            }
+            let Some(room_id) = current.room_id else {
+                continue;
+            };
+            match self.messenger.set_typing(&room_id, true).await {
+                Ok(()) => refreshed += 1,
+                Err(err) => {
+                    warn!(room_id, error = %err, "failed to refresh typing indicator for running session");
+                }
+            }
+        }
+        Ok(refreshed)
     }
 
     /// Reconciles locally stored sessions on daemon startup or reconnect by ensuring their Rooms
@@ -379,6 +433,26 @@ impl NotificationCoordinator {
             }
         }
 
+        let detached_alerts = {
+            let store = Arc::clone(&self.store);
+            tokio::task::spawn_blocking(move || store.list_detached_alerts())
+                .await
+                .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??
+        };
+        for detached in detached_alerts {
+            let key = detached.key.clone();
+            let session_mutex = self.acquire_session_lock(&key.storage_key()).await;
+            let _guard = session_mutex.lock().await;
+            if let Err(err) = self.drain_detached_alert(&detached, now_ms).await {
+                warn!(
+                    session = %key.storage_key(),
+                    error = %err,
+                    "failed to drain detached terminal alert on reconnect"
+                );
+                errors.push(format!("{}: {err}", key.storage_key()));
+            }
+        }
+
         if errors.is_empty() {
             Ok(synced)
         } else {
@@ -388,6 +462,82 @@ impl NotificationCoordinator {
                 errors.join("; ")
             )))
         }
+    }
+
+    async fn drain_detached_alert(
+        &self,
+        detached: &DetachedPendingAlert,
+        now_ms: u64,
+    ) -> Result<bool, MatrixError> {
+        let room_id = self
+            .provisioner
+            .ensure_room_for_session(&detached.key, &detached.alert.cwd, now_ms)
+            .await?;
+
+        let final_body = format_terminal_message(
+            detached.alert.state,
+            &detached.alert.cwd,
+            detached.alert.summary.as_deref(),
+        );
+        match self
+            .messenger
+            .send_message_with_txn_id(&room_id, &final_body, &detached.alert.txn_id)
+            .await
+        {
+            Ok(_) => {
+                self.update_detached_alert(&detached.key, &detached.alert.txn_id, |_| false)
+                    .await?;
+                Ok(true)
+            }
+            Err(MessengerError::PermanentFailure(msg)) => {
+                let next_failures = detached.alert.permanent_failures.saturating_add(1);
+                if next_failures >= MAX_PERMANENT_ALERT_FAILURES {
+                    error!(
+                        session = %detached.key.storage_key(),
+                        txn_id = %detached.alert.txn_id,
+                        failures = next_failures,
+                        error = %msg,
+                        "dropping permanently unsendable detached terminal alert"
+                    );
+                    self.update_detached_alert(&detached.key, &detached.alert.txn_id, |_| false)
+                        .await?;
+                } else {
+                    self.update_detached_alert(
+                        &detached.key,
+                        &detached.alert.txn_id,
+                        move |item| {
+                            item.permanent_failures = next_failures;
+                            true
+                        },
+                    )
+                    .await?;
+                }
+                Err(MatrixError::Messenger(MessengerError::PermanentFailure(
+                    msg,
+                )))
+            }
+            Err(err) => Err(MatrixError::Messenger(err)),
+        }
+    }
+
+    async fn update_detached_alert<F>(
+        &self,
+        key: &SessionKey,
+        txn_id: &str,
+        mut update: F,
+    ) -> Result<(), MatrixError>
+    where
+        F: FnMut(&mut PendingTerminalAlert) -> bool + Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        let key = key.clone();
+        let txn_id = txn_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            store.update_detached_alert(&key, &txn_id, &mut update)
+        })
+        .await
+        .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+        Ok(())
     }
 
     async fn sync_single_session(
@@ -489,6 +639,12 @@ impl NotificationCoordinator {
                     }
                 }
                 Err(MessengerError::OperationFailed(msg)) => {
+                    let err = MatrixError::Messenger(MessengerError::OperationFailed(msg));
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                Err(MessengerError::PermanentFailure(msg)) => {
                     let next_failures = alert.permanent_failures.saturating_add(1);
                     if next_failures >= MAX_PERMANENT_ALERT_FAILURES {
                         error!(
@@ -512,7 +668,7 @@ impl NotificationCoordinator {
                     {
                         first_error = Some(store_err);
                     }
-                    let err = MatrixError::Messenger(MessengerError::OperationFailed(msg));
+                    let err = MatrixError::Messenger(MessengerError::PermanentFailure(msg));
                     if first_error.is_none() {
                         first_error = Some(err);
                     }

@@ -29,6 +29,7 @@ const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STATUS_SESSIONS: usize = 128;
 const MAX_CONCURRENT_BLOCKING_IPC: usize = 16;
 const PENDING_ALERT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const RUNNING_TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Core request processor coordinating session registration, adapter dispatch, and status queries.
 pub struct DaemonCore {
@@ -117,7 +118,7 @@ impl DaemonCore {
                     space_linked: false,
                     status: item.status,
                     active_turn_id: None,
-                    active_turn_explicit: false,
+                    active_turn_explicit: None,
                     active_turn_started_at_ms: 0,
                     turn_generation: 0,
                     event_revision: 0,
@@ -301,7 +302,7 @@ fn record_agent_event_in_store(
         space_linked: false,
         status: SessionState::Idle,
         active_turn_id: None,
-        active_turn_explicit: false,
+        active_turn_explicit: None,
         active_turn_started_at_ms: 0,
         turn_generation: 0,
         event_revision: 0,
@@ -349,26 +350,32 @@ fn record_agent_event_in_store(
         }
         record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
 
+        let mut bump_revision = false;
         match event.kind {
             AgentEventKind::SessionStart => {
                 if is_fresh {
-                    if matches!(
+                    let was_terminal = matches!(
                         record.status,
                         SessionState::Completed | SessionState::Failed | SessionState::Interrupted
-                    ) {
+                    );
+                    if was_terminal {
                         record.status = SessionState::Idle;
+                        bump_revision = true;
                     }
-                    accepted = true;
+                    if was_terminal || record.room_id.is_none() {
+                        accepted = true;
+                    }
                 }
             }
             AgentEventKind::SessionEnd => {
                 if is_fresh {
                     record.status = SessionState::Idle;
                     record.active_turn_id = None;
-                    record.active_turn_explicit = false;
+                    record.active_turn_explicit = None;
                     record.active_turn_started_at_ms = 0;
                     record.progress_event_id = None;
                     accepted = true;
+                    bump_revision = true;
                 }
             }
             AgentEventKind::TurnStarted => {
@@ -376,13 +383,13 @@ fn record_agent_event_in_store(
                     record.status = SessionState::Running;
                     match &event.turn_id {
                         Some(turn_id) => {
-                            let same_explicit = record.active_turn_explicit
+                            let same_explicit = record.is_active_turn_explicit()
                                 && record.active_turn_id.as_deref() == Some(turn_id.as_str());
                             if !same_explicit {
                                 record.turn_generation = record.turn_generation.saturating_add(1);
                                 record.progress_event_id = None;
                                 record.active_turn_id = Some(turn_id.clone());
-                                record.active_turn_explicit = true;
+                                record.active_turn_explicit = Some(true);
                                 record.active_turn_started_at_ms = event.occurred_at_ms;
                             }
                         }
@@ -391,11 +398,12 @@ fn record_agent_event_in_store(
                             record.progress_event_id = None;
                             record.active_turn_id =
                                 Some(format!("generated:{}", record.turn_generation));
-                            record.active_turn_explicit = false;
+                            record.active_turn_explicit = Some(false);
                             record.active_turn_started_at_ms = event.occurred_at_ms;
                         }
                     }
                     accepted = true;
+                    bump_revision = true;
                 }
             }
             AgentEventKind::ToolStarted | AgentEventKind::ToolFinished => {
@@ -403,6 +411,7 @@ fn record_agent_event_in_store(
                     record.status = SessionState::Running;
                     bind_active_turn(record, event.turn_id.as_deref(), event.occurred_at_ms);
                     accepted = true;
+                    bump_revision = true;
                 }
             }
             AgentEventKind::ApprovalRequested => {
@@ -410,6 +419,7 @@ fn record_agent_event_in_store(
                     record.status = SessionState::WaitingApproval;
                     bind_active_turn(record, event.turn_id.as_deref(), event.occurred_at_ms);
                     accepted = true;
+                    bump_revision = true;
                 }
             }
             AgentEventKind::TurnCompleted
@@ -417,12 +427,12 @@ fn record_agent_event_in_store(
             | AgentEventKind::TurnInterrupted => unreachable!(),
         }
 
-        if accepted {
+        if bump_revision {
             record.event_revision = record.event_revision.saturating_add(1);
         }
         observed_generation = record.turn_generation;
         observed_revision = record.event_revision;
-        observed_explicit_turn_id = if record.active_turn_explicit {
+        observed_explicit_turn_id = if record.is_active_turn_explicit() {
             record.active_turn_id.clone()
         } else {
             None
@@ -442,20 +452,21 @@ fn bind_active_turn(
     incoming_turn_id: Option<&str>,
     occurred_at_ms: u64,
 ) {
+    let active_explicit = record.is_active_turn_explicit();
     match incoming_turn_id {
         Some(turn_id) => {
-            if record.active_turn_explicit && record.active_turn_id.as_deref() == Some(turn_id) {
+            if active_explicit && record.active_turn_id.as_deref() == Some(turn_id) {
                 return;
             }
-            if record.active_turn_id.is_some() && !record.active_turn_explicit {
+            if record.active_turn_id.is_some() && !active_explicit {
                 record.active_turn_id = Some(turn_id.to_owned());
-                record.active_turn_explicit = true;
+                record.active_turn_explicit = Some(true);
                 return;
             }
             record.turn_generation = record.turn_generation.saturating_add(1);
             record.progress_event_id = None;
             record.active_turn_id = Some(turn_id.to_owned());
-            record.active_turn_explicit = true;
+            record.active_turn_explicit = Some(true);
             record.active_turn_started_at_ms = occurred_at_ms;
         }
         None => {
@@ -463,7 +474,7 @@ fn bind_active_turn(
                 record.turn_generation = record.turn_generation.saturating_add(1);
                 record.progress_event_id = None;
                 record.active_turn_id = Some(format!("generated:{}", record.turn_generation));
-                record.active_turn_explicit = false;
+                record.active_turn_explicit = Some(false);
                 record.active_turn_started_at_ms = occurred_at_ms;
             }
         }
@@ -473,7 +484,23 @@ fn bind_active_turn(
 /// Runs the local IPC daemon loop until `shutdown` signals `true`.
 pub async fn run_daemon(
     core: Arc<DaemonCore>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), IpcError> {
+    run_daemon_with_intervals(
+        core,
+        shutdown,
+        PENDING_ALERT_RETRY_INTERVAL,
+        RUNNING_TYPING_REFRESH_INTERVAL,
+    )
+    .await
+}
+
+/// Runs the local IPC daemon loop with explicit background retry and typing-refresh cadences.
+pub async fn run_daemon_with_intervals(
+    core: Arc<DaemonCore>,
     mut shutdown: watch::Receiver<bool>,
+    retry_interval: Duration,
+    typing_refresh_interval: Duration,
 ) -> Result<(), IpcError> {
     let server = LocalIpcServer::bind(core.config().socket_path.clone()).await?;
     let socket_path = server.socket_path().to_path_buf();
@@ -512,9 +539,14 @@ pub async fn run_daemon(
                 }
             }
 
-            let mut ticker = interval(PENDING_ALERT_RETRY_INTERVAL);
-            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            ticker.tick().await;
+            let mut retry_ticker = interval(retry_interval);
+            retry_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            retry_ticker.tick().await;
+
+            let mut typing_ticker = interval(typing_refresh_interval);
+            typing_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            typing_ticker.tick().await;
+
             loop {
                 tokio::select! {
                     changed = retry_shutdown.changed() => {
@@ -522,7 +554,7 @@ pub async fn run_daemon(
                             break;
                         }
                     }
-                    _ = ticker.tick() => {
+                    _ = retry_ticker.tick() => {
                         match notifier.retry_pending_terminal_alerts(now_unix_ms()).await {
                             Ok(count) if count > 0 => {
                                 info!(drained = count, "delivered queued Matrix terminal alerts on retry");
@@ -531,6 +563,11 @@ pub async fn run_daemon(
                             Err(err) => {
                                 warn!(error = %err, "scheduled retry of queued Matrix terminal alerts failed");
                             }
+                        }
+                    }
+                    _ = typing_ticker.tick() => {
+                        if let Err(err) = notifier.refresh_running_typing().await {
+                            warn!(error = %err, "periodic Matrix typing refresh failed");
                         }
                     }
                 }
@@ -673,10 +710,11 @@ fn apply_terminal_transition(
     terminal_state: SessionState,
     enqueue_terminal_alerts: bool,
 ) -> bool {
+    let active_explicit = record.is_active_turn_explicit();
     match (
         event.turn_id.as_deref(),
         record.active_turn_id.as_deref(),
-        record.active_turn_explicit,
+        active_explicit,
     ) {
         (Some(incoming), Some(active), true) if incoming != active => return false,
         (Some(incoming), Some(active), true) if incoming == active => {}
@@ -699,31 +737,27 @@ fn apply_terminal_transition(
         _ => {}
     }
 
-    let (turn_token, explicit_turn_id, completed_label) = match (
-        &event.turn_id,
-        &record.active_turn_id,
-        record.active_turn_explicit,
-    ) {
-        (Some(tid), _, _) => (format!("explicit:{tid}"), Some(tid.clone()), tid.clone()),
-        (None, Some(active), true) => (
-            format!("explicit:{active}"),
-            Some(active.clone()),
-            active.clone(),
-        ),
-        (None, Some(_), false) => {
-            let token = format!("generated:{}", record.turn_generation);
-            (token.clone(), None, token)
-        }
-        (None, None, _) => {
-            record.turn_generation = record.turn_generation.saturating_add(1);
-            let token = format!("generated:{}", record.turn_generation);
-            (token.clone(), None, token)
-        }
-    };
+    let (turn_token, explicit_turn_id, completed_label) =
+        match (&event.turn_id, &record.active_turn_id, active_explicit) {
+            (Some(tid), _, _) => (format!("explicit:{tid}"), Some(tid.clone()), tid.clone()),
+            (None, Some(active), true) => (
+                format!("explicit:{active}"),
+                Some(active.clone()),
+                active.clone(),
+            ),
+            (None, Some(_), false) => {
+                let token = format!("generated:{}", record.turn_generation);
+                (token.clone(), None, token)
+            }
+            (None, None, _) => {
+                record.turn_generation = record.turn_generation.saturating_add(1);
+                let token = format!("generated:{}", record.turn_generation);
+                (token.clone(), None, token)
+            }
+        };
 
-    let matches_active_explicit = explicit_turn_id.is_some()
-        && record.active_turn_explicit
-        && record.active_turn_id == explicit_turn_id;
+    let matches_active_explicit =
+        explicit_turn_id.is_some() && active_explicit && record.active_turn_id == explicit_turn_id;
 
     let already_known = record.notified_turn_tokens.iter().any(|t| t == &turn_token)
         || record
@@ -747,7 +781,7 @@ fn apply_terminal_transition(
     record.status = terminal_state;
     record.last_completed_turn_id = Some(completed_label);
     record.active_turn_id = None;
-    record.active_turn_explicit = false;
+    record.active_turn_explicit = None;
     record.active_turn_started_at_ms = 0;
 
     if enqueue_terminal_alerts && !already_known {

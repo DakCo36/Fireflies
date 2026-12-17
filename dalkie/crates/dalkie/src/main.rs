@@ -12,7 +12,7 @@ use dalkie_core::codex_poc::{
 };
 use dalkie_core::config::Config;
 use dalkie_core::domain::AgentKind;
-use dalkie_core::ipc::{IpcRequest, IpcResponse, LocalIpcClient, MAX_IPC_FRAME_BYTES};
+use dalkie_core::ipc::{IpcRequest, IpcResponse, LocalIpcClient, MAX_HOOK_PAYLOAD_BYTES};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -223,14 +223,14 @@ async fn handle_hook(config_path: Option<&std::path::Path>, socket: Option<PathB
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0);
     let mut input = String::new();
-    let max_bytes = (MAX_IPC_FRAME_BYTES as u64).saturating_add(1);
+    let max_bytes = (MAX_HOOK_PAYLOAD_BYTES as u64).saturating_add(1);
     if let Err(err) = io::stdin().take(max_bytes).read_to_string(&mut input) {
         eprintln!("dalkie hook: failed to read stdin: {err}");
         return;
     }
-    if input.len() > MAX_IPC_FRAME_BYTES {
+    if input.len() > MAX_HOOK_PAYLOAD_BYTES {
         eprintln!(
-            "dalkie hook: payload exceeded maximum IPC frame size ({MAX_IPC_FRAME_BYTES} bytes)"
+            "dalkie hook: payload exceeded maximum hook payload size ({MAX_HOOK_PAYLOAD_BYTES} bytes)"
         );
         return;
     }
