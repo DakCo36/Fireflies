@@ -8,6 +8,7 @@ use std::sync::Arc;
 use clap::Parser;
 use dalkie_core::config::Config;
 use dalkied::daemon::{DaemonCore, run_daemon};
+use dalkied::matrix::MatrixMessenger;
 use dalkied::store::JsonSessionStore;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -50,7 +51,12 @@ async fn run(cli: DaemonCli) -> Result<(), Box<dyn std::error::Error>> {
         &config.store_path,
         config.max_processed_events,
     )?);
-    let core = Arc::new(DaemonCore::new(config, store));
+    let mut core = DaemonCore::new(config.clone(), store);
+    if config.matrix.homeserver_url.is_some() {
+        let messenger = Arc::new(MatrixMessenger::connect(&config).await?);
+        core = core.with_messenger(messenger);
+    }
+    let core = Arc::new(core);
     let (tx, rx) = watch::channel(false);
     let shutdown_task = tokio::spawn(async move {
         wait_for_shutdown_signal().await;

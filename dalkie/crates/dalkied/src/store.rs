@@ -499,6 +499,7 @@ mod tests {
             key: SessionKey::new(machine, AgentKind::Codex, session),
             cwd: "/Users/dev/app".to_owned(),
             room_id: room.map(ToOwned::to_owned),
+            space_linked: room.is_some(),
             status: SessionState::Running,
             active_turn_id: Some("turn-1".to_owned()),
             progress_event_id: None,

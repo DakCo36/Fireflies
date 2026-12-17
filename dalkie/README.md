@@ -13,6 +13,7 @@ Bridge local coding agent sessions (starting with Codex CLI) to per-machine Matr
 - `DAK-268`: Codex bidirectional integration PoC. See [docs/codex-integration-poc.md](./docs/codex-integration-poc.md).
 - `DAK-270`: Daemon core, TOML configuration, Unix domain socket IPC, and single-writer atomic JSON `SessionStore`.
 - `DAK-271`: 3-crate `dalkie` / `dalkied` workspace split, `AdapterRegistry`, `CodexAdapter` (hook parsing, `codex queue --resume` delivery, startup offline-session reconciliation), and `dalkie codex install-hooks`.
+- `DAK-272`: `MatrixMessenger` (`matrix-sdk 0.20` E2EE + persistent SQLite crypto store, `0600` session restoration, per-machine Space, per-session E2EE Room — linked only into `dalkied`), `RoomProvisioner`, and `FakeMessenger`.
 
 ## Configuration (`~/.config/dalkie/config.toml`)
 

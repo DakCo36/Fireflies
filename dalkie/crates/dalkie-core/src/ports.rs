@@ -89,13 +89,21 @@ pub trait Messenger: Send + Sync {
         machine_id: &'a str,
     ) -> BoxFuture<'a, Result<String, MessengerError>>;
 
-    /// Ensures a private E2EE Room exists inside `space_id` for `key` and returns its Room ID.
+    /// Creates a private E2EE Room for `key` (intended for `space_id`) and returns its Room ID.
     fn ensure_session_room<'a>(
         &'a self,
         space_id: &'a str,
         key: &'a SessionKey,
         cwd: &'a str,
     ) -> BoxFuture<'a, Result<String, MessengerError>>;
+
+    /// Links an existing session Room (`room_id`) under the machine Space (`space_id`) via
+    /// `m.space.child`. Must fail explicitly if the link state event cannot be sent.
+    fn link_room_to_space<'a>(
+        &'a self,
+        space_id: &'a str,
+        room_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), MessengerError>>;
 
     /// Toggles the Matrix typing indicator in `room_id`.
     fn set_typing<'a>(

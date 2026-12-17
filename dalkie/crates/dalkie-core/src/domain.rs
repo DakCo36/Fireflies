@@ -112,6 +112,9 @@ pub struct SessionRecord {
     /// Associated Matrix private Room ID, once provisioned.
     #[serde(default)]
     pub room_id: Option<String>,
+    /// Whether `room_id` has been linked to its machine Matrix Space via `m.space.child`.
+    #[serde(default)]
+    pub space_linked: bool,
     /// Current lifecycle state of the session.
     #[serde(default)]
     pub status: SessionState,
