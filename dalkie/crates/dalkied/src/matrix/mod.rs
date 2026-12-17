@@ -885,12 +885,23 @@ impl MatrixMessenger {
                 && let Some(since) = since_token
                 && let Some(prev_batch) = joined.timeline.prev_batch.as_deref()
             {
-                let Some(events) =
-                    recover_limited_timeline_gap(&room, prev_batch, since, shutdown).await?
-                else {
-                    return Ok(());
-                };
-                recovered_events = events;
+                match recover_limited_timeline_gap(&room, prev_batch, since, shutdown).await? {
+                    GapRecoveryOutcome::Recovered(events) => {
+                        recovered_events = events;
+                    }
+                    GapRecoveryOutcome::Shutdown => {
+                        return Ok(());
+                    }
+                    GapRecoveryOutcome::TerminalRoomAccess(reason) => {
+                        warn!(
+                            room_id = %room_id_str,
+                            error = %reason,
+                            "terminal room-access failure during limited-timeline recovery; finishing room without dispatching retained events"
+                        );
+                        completed_rooms.insert(room_id.clone());
+                        continue;
+                    }
+                }
             }
 
             for timeline_event in recovered_events.iter().chain(joined.timeline.events.iter()) {
@@ -1097,22 +1108,37 @@ impl MatrixMessenger {
     }
 }
 
-/// Paginates backward from `prev_batch` toward `since_token`, returning `Ok(None)` if
-/// `shutdown` is signaled while a request is in flight. Continues across empty chunks whenever
-/// `end` advances, and stops based solely on pagination progress or the bounded page budget so a
-/// single out-of-order stale event cannot hide a newer reply on an earlier page.
+enum GapRecoveryOutcome {
+    Recovered(Vec<TimelineEvent>),
+    Shutdown,
+    TerminalRoomAccess(String),
+}
+
+fn is_terminal_room_access_error(err: &matrix_sdk::Error) -> bool {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+
+    matches!(
+        err.client_api_error_kind(),
+        Some(ErrorKind::Forbidden | ErrorKind::NotFound | ErrorKind::GuestAccessForbidden)
+    )
+}
+
+/// Paginates backward from `prev_batch` toward `since_token`. Returns
+/// [`GapRecoveryOutcome::Shutdown`] if `shutdown` is signaled while a request is in flight, or
+/// [`GapRecoveryOutcome::TerminalRoomAccess`] if the homeserver permanently denies room access
+/// (e.g. HTTP 403 `M_FORBIDDEN` after removal), while bubbling transient errors for retry.
 async fn recover_limited_timeline_gap(
     room: &Room,
     prev_batch: &str,
     since_token: &str,
     shutdown: &mut watch::Receiver<bool>,
-) -> Result<Option<Vec<TimelineEvent>>, MatrixError> {
+) -> Result<GapRecoveryOutcome, MatrixError> {
     let mut cursor = prev_batch.to_owned();
     let mut pages_oldest_first: Vec<Vec<TimelineEvent>> = Vec::new();
 
     for _ in 0..MAX_GAP_RECOVERY_PAGES {
         if *shutdown.borrow() {
-            return Ok(None);
+            return Ok(GapRecoveryOutcome::Shutdown);
         }
         let mut options = MessagesOptions::backward().from(cursor.as_str());
         options.to = Some(since_token.to_owned());
@@ -1121,13 +1147,21 @@ async fn recover_limited_timeline_gap(
         let page = tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    return Ok(None);
+                    return Ok(GapRecoveryOutcome::Shutdown);
                 }
                 continue;
             }
-            res = room.messages(options) => res.map_err(|err| {
-                MatrixError::Sdk(format!("limited-timeline pagination failed: {err}"))
-            })?,
+            res = room.messages(options) => match res {
+                Ok(page) => page,
+                Err(err) if is_terminal_room_access_error(&err) => {
+                    return Ok(GapRecoveryOutcome::TerminalRoomAccess(err.to_string()));
+                }
+                Err(err) => {
+                    return Err(MatrixError::Sdk(format!(
+                        "limited-timeline pagination failed: {err}"
+                    )));
+                }
+            },
         };
 
         if !page.chunk.is_empty() {
@@ -1146,7 +1180,9 @@ async fn recover_limited_timeline_gap(
     }
 
     pages_oldest_first.reverse();
-    Ok(Some(pages_oldest_first.into_iter().flatten().collect()))
+    Ok(GapRecoveryOutcome::Recovered(
+        pages_oldest_first.into_iter().flatten().collect(),
+    ))
 }
 
 async fn sleep_until_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
