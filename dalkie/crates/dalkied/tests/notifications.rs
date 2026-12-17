@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use dalkie_core::config::Config;
-use dalkie_core::domain::{AgentEvent, AgentEventKind, AgentKind};
+use dalkie_core::domain::{AgentEvent, AgentEventKind, AgentKind, SessionKey};
 use dalkied::adapters::AdapterRegistry;
 use dalkied::daemon::DaemonCore;
 use dalkied::matrix::fake::FakeMessenger;
-use dalkied::store::JsonSessionStore;
+use dalkied::store::{JsonSessionStore, SessionStore};
 use tempfile::tempdir;
 
 fn event(
@@ -110,6 +110,7 @@ async fn updates_single_progress_message_and_emits_terminal_alert_once_per_turn(
     assert!(completed.edited_progress_message);
     assert!(completed.sent_terminal_alert);
 
+    let typing_before_dup = messenger.typing_history().len();
     let duplicate = core
         .process_event_sync(event(
             "sess-1",
@@ -123,6 +124,11 @@ async fn updates_single_progress_message_and_emits_terminal_alert_once_per_turn(
         .expect("duplicate turn completed")
         .expect("outcome");
     assert!(!duplicate.sent_terminal_alert);
+    assert_eq!(
+        messenger.typing_history().len(),
+        typing_before_dup,
+        "duplicate terminal replay must not emit extra typing changes"
+    );
 
     let messages = messenger.messages();
     let new_messages: Vec<_> = messages
@@ -219,6 +225,23 @@ async fn distinguishes_approval_wait_failure_and_interruption_alerts() {
         .expect("outcome");
     assert!(interrupted.sent_terminal_alert);
 
+    let replay_turn_a = core
+        .process_event_sync(event(
+            "sess-2",
+            AgentEventKind::TurnFailed,
+            Some("turn-a"),
+            None,
+            Some("late replay of turn-a after turn-b finished"),
+            40,
+        ))
+        .await
+        .expect("replay turn a")
+        .expect("outcome");
+    assert!(
+        !replay_turn_a.sent_terminal_alert,
+        "replay of turn A after turn B completed must be suppressed"
+    );
+
     let bodies: Vec<String> = messenger
         .messages()
         .into_iter()
@@ -229,10 +252,125 @@ async fn distinguishes_approval_wait_failure_and_interruption_alerts() {
     assert!(bodies[1].contains("[실패]"));
     assert!(bodies[2].contains("[진행]"));
     assert!(bodies[3].contains("[중단]"));
+    assert_eq!(bodies.len(), 4);
 }
 
 #[tokio::test]
-async fn ignores_delayed_turn_events_and_reconciles_reconnected_sessions() {
+async fn retains_pending_terminal_alert_across_disconnect_and_next_turn_and_handles_idless_turns() {
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(JsonSessionStore::open(dir.path().join("state.json"), 64).expect("store"));
+    let messenger = Arc::new(FakeMessenger::new(vec!["@wonjae:example.com".to_owned()]));
+    let mut config = Config::default_for_host();
+    config.machine_id = "laptop".to_owned();
+
+    let core = DaemonCore::with_adapters(
+        config,
+        Arc::clone(&store) as _,
+        Arc::new(AdapterRegistry::new()),
+    )
+    .with_messenger(Arc::clone(&messenger) as _);
+
+    core.process_event_sync(event(
+        "sess-outbox",
+        AgentEventKind::TurnStarted,
+        None,
+        None,
+        None,
+        10,
+    ))
+    .await
+    .expect("start idless turn 1");
+
+    messenger.set_disconnected(true);
+    assert!(
+        core.process_event_sync(event(
+            "sess-outbox",
+            AgentEventKind::TurnCompleted,
+            None,
+            None,
+            Some("turn 1 finished while offline"),
+            20,
+        ))
+        .await
+        .is_err(),
+        "offline completion must report send error while retaining pending alert"
+    );
+
+    let key = SessionKey::new("laptop", AgentKind::Codex, "sess-outbox");
+    let after_offline = store.get_session(&key).expect("get").expect("exists");
+    assert_eq!(after_offline.progress_event_id, None);
+    assert_eq!(after_offline.pending_terminal_alerts.len(), 1);
+
+    core.record_agent_event(event(
+        "sess-outbox",
+        AgentEventKind::TurnStarted,
+        None,
+        None,
+        None,
+        30,
+    ))
+    .expect("start idless turn 2 before turn 1 alert delivered");
+
+    messenger.set_disconnected(false);
+    let synced = core
+        .notifier()
+        .expect("notifier")
+        .sync_reconnected_sessions(40)
+        .await
+        .expect("reconnect sync drains pending turn 1 alert");
+    assert_eq!(synced, 1);
+
+    assert_eq!(
+        messenger.typing_history().last().map(|(_, t)| *t),
+        Some(true),
+        "delivering turn 1's pending alert must preserve turn 2's running typing state"
+    );
+
+    let turn2_done = core
+        .process_event_sync(event(
+            "sess-outbox",
+            AgentEventKind::TurnCompleted,
+            None,
+            None,
+            Some("turn 2 done"),
+            50,
+        ))
+        .await
+        .expect("complete idless turn 2")
+        .expect("outcome");
+    assert!(turn2_done.sent_terminal_alert);
+
+    let idless_replay = core
+        .process_event_sync(event(
+            "sess-outbox",
+            AgentEventKind::TurnCompleted,
+            None,
+            None,
+            Some("duplicate idless stop"),
+            51,
+        ))
+        .await
+        .expect("idless replay")
+        .expect("outcome");
+    assert!(!idless_replay.sent_terminal_alert);
+
+    let terminal_msgs: Vec<_> = messenger
+        .messages()
+        .into_iter()
+        .filter(|m| m.replaces_event_id.is_none() && m.body.contains("[완료]"))
+        .collect();
+    assert_eq!(terminal_msgs.len(), 2);
+    assert!(
+        terminal_msgs[0]
+            .body
+            .contains("turn 1 finished while offline")
+    );
+    assert!(terminal_msgs[1].body.contains("turn 2 done"));
+}
+
+#[tokio::test]
+async fn delivers_alerts_despite_typing_or_edit_errors_and_continues_reconnect_on_partial_failure()
+{
     let dir = tempdir().expect("tempdir");
     let store = Arc::new(JsonSessionStore::open(dir.path().join("state.json"), 64).expect("store"));
     let messenger = Arc::new(FakeMessenger::new(vec!["@wonjae:example.com".to_owned()]));
@@ -242,73 +380,122 @@ async fn ignores_delayed_turn_events_and_reconciles_reconnected_sessions() {
     let core = DaemonCore::with_adapters(config, store, Arc::new(AdapterRegistry::new()))
         .with_messenger(Arc::clone(&messenger) as _);
 
+    let run_out = core
+        .process_event_sync(event(
+            "sess-running",
+            AgentEventKind::TurnStarted,
+            Some("turn-r"),
+            None,
+            None,
+            100,
+        ))
+        .await
+        .expect("start running session")
+        .expect("outcome");
+
+    let done_out = core
+        .process_event_sync(event(
+            "sess-done",
+            AgentEventKind::TurnStarted,
+            Some("turn-d"),
+            None,
+            None,
+            100,
+        ))
+        .await
+        .expect("start done session")
+        .expect("outcome");
+
+    messenger.set_fail_typing(true);
+    messenger.set_fail_edit(true);
+
+    let approval = core
+        .process_event_sync(event(
+            "sess-done",
+            AgentEventKind::ApprovalRequested,
+            Some("turn-d"),
+            Some("shell"),
+            None,
+            110,
+        ))
+        .await
+        .expect("approval alert succeeds despite typing/edit errors")
+        .expect("outcome");
+    assert!(approval.sent_approval_alert);
+
+    let terminal = core
+        .process_event_sync(event(
+            "sess-done",
+            AgentEventKind::TurnCompleted,
+            Some("turn-d"),
+            None,
+            Some("finished cleanly"),
+            120,
+        ))
+        .await
+        .expect("terminal alert succeeds despite typing/edit errors")
+        .expect("outcome");
+    assert!(terminal.sent_terminal_alert);
+
+    messenger.set_fail_typing(false);
+    messenger.set_fail_edit(false);
+
+    let before_sync = messenger.typing_history().len();
+    let synced = core
+        .notifier()
+        .expect("notifier")
+        .sync_reconnected_sessions(200)
+        .await
+        .expect("sync both sessions");
+    assert_eq!(synced, 2);
+
+    let new_typing = &messenger.typing_history()[before_sync..];
+    assert!(new_typing.contains(&(run_out.room_id.clone(), true)));
+    assert!(new_typing.contains(&(done_out.room_id.clone(), false)));
+
+    let before_partial = messenger.typing_history().len();
+    messenger.set_room_failing(&done_out.room_id, true);
+    let partial = core
+        .notifier()
+        .expect("notifier")
+        .sync_reconnected_sessions(210)
+        .await;
+    assert!(
+        partial.is_err(),
+        "partial sync must report failing room after processing remaining rooms"
+    );
+    let partial_typing = &messenger.typing_history()[before_partial..];
+    assert!(
+        partial_typing.contains(&(run_out.room_id.clone(), true)),
+        "healthy session must still synchronize when another session fails"
+    );
+
+    messenger.set_room_failing(&done_out.room_id, false);
     core.process_event_sync(event(
-        "sess-3",
-        AgentEventKind::TurnStarted,
-        Some("turn-new"),
+        "sess-stale",
+        AgentEventKind::SessionStart,
+        None,
         None,
         None,
         200,
     ))
     .await
-    .expect("start new turn");
-
-    let delayed_complete = core
+    .expect("seed idle session at ts=200");
+    let msgs_before_stale = messenger.messages().len();
+    let typing_before_stale = messenger.typing_history().len();
+    let stale_terminal = core
         .process_event_sync(event(
-            "sess-3",
+            "sess-stale",
             AgentEventKind::TurnCompleted,
             Some("turn-old"),
             None,
-            Some("stale completion"),
+            Some("rejected stale completion"),
             100,
         ))
         .await
-        .expect("delayed complete")
+        .expect("stale terminal rejected cleanly")
         .expect("outcome");
-    assert!(!delayed_complete.sent_terminal_alert);
-    assert_eq!(
-        messenger.typing_history().last().map(|(_, t)| *t),
-        Some(true)
-    );
-
-    let synced = core
-        .notifier()
-        .expect("notifier")
-        .sync_reconnected_sessions(250)
-        .await
-        .expect("sync reconnected");
-    assert_eq!(synced, 1);
-    assert_eq!(
-        messenger.typing_history().last().map(|(_, t)| *t),
-        Some(true)
-    );
-
-    core.process_event_sync(event(
-        "sess-3",
-        AgentEventKind::TurnCompleted,
-        Some("turn-new"),
-        None,
-        Some("done"),
-        300,
-    ))
-    .await
-    .expect("complete new turn");
-
-    let stale_start = core
-        .process_event_sync(event(
-            "sess-3",
-            AgentEventKind::TurnStarted,
-            Some("turn-ancient"),
-            None,
-            None,
-            50,
-        ))
-        .await
-        .expect("stale start")
-        .expect("outcome");
-    assert!(!stale_start.edited_progress_message);
-    assert_eq!(
-        messenger.typing_history().last().map(|(_, t)| *t),
-        Some(false)
-    );
+    assert!(!stale_terminal.sent_terminal_alert);
+    assert_eq!(messenger.messages().len(), msgs_before_stale);
+    assert_eq!(messenger.typing_history().len(), typing_before_stale);
 }

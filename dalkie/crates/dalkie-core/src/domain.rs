@@ -102,6 +102,28 @@ pub enum SessionState {
     Interrupted,
 }
 
+/// Persisted terminal alert awaiting confirmed Matrix delivery (`DAK-273`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTerminalAlert {
+    /// Stable per-turn deduplication token (explicit `turn_id` or `gen:<turn_generation>`).
+    pub turn_token: String,
+    /// Stable Matrix transaction ID persisted before the first send attempt for idempotent retries.
+    pub txn_id: String,
+    /// Terminal session state (`Completed`, `Failed`, or `Interrupted`).
+    pub state: SessionState,
+    /// Working directory snapshot captured when the turn terminated.
+    pub cwd: String,
+    /// Optional final summary captured from the terminal event.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Progress message event ID captured and cleared atomically on turn termination.
+    #[serde(default)]
+    pub progress_event_id: Option<String>,
+    /// Optional tool name carried by the terminal event.
+    #[serde(default)]
+    pub tool_name: Option<String>,
+}
+
 /// Persisted state and Matrix Room association for a single coding agent session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
@@ -121,6 +143,9 @@ pub struct SessionRecord {
     /// Currently active turn identifier, if a turn is in progress.
     #[serde(default)]
     pub active_turn_id: Option<String>,
+    /// Monotonically increasing local turn generation distinguishing turns with or without IDs.
+    #[serde(default)]
+    pub turn_generation: u64,
     /// Matrix event ID of the single progress message updated during a long turn.
     #[serde(default)]
     pub progress_event_id: Option<String>,
@@ -130,6 +155,12 @@ pub struct SessionRecord {
     /// Most recent turn identifier whose terminal Matrix notification was successfully sent.
     #[serde(default)]
     pub last_notified_turn_id: Option<String>,
+    /// Bounded FIFO history of recently notified terminal turn tokens for replay deduplication.
+    #[serde(default)]
+    pub notified_turn_tokens: Vec<String>,
+    /// Persisted terminal alerts awaiting confirmed Matrix delivery.
+    #[serde(default)]
+    pub pending_terminal_alerts: Vec<PendingTerminalAlert>,
     /// Last update timestamp in Unix epoch milliseconds.
     pub updated_at_ms: u64,
 }

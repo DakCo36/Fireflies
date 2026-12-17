@@ -68,9 +68,12 @@ fn discovers_offline_codex_sessions_and_reconciles_without_clobbering_room_id() 
             space_linked: true,
             status: SessionState::Running,
             active_turn_id: Some("turn-7".to_owned()),
+            turn_generation: 1,
             progress_event_id: None,
             last_completed_turn_id: None,
             last_notified_turn_id: None,
+            notified_turn_tokens: Vec::new(),
+            pending_terminal_alerts: Vec::new(),
             updated_at_ms: 1,
         })
         .expect("seed existing session");

@@ -23,7 +23,9 @@ use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{ReplacementMetadata, RoomMessageEventContent};
 use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::room::RoomType;
-use matrix_sdk::ruma::{DeviceId, EventId, OwnedDeviceId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{
+    DeviceId, EventId, OwnedDeviceId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+};
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::{Client, SessionMeta, SessionTokens};
 use serde::{Deserialize, Serialize};
@@ -367,9 +369,12 @@ impl RoomProvisioner {
                 space_linked,
                 status: SessionState::Idle,
                 active_turn_id: None,
+                turn_generation: 0,
                 progress_event_id: None,
                 last_completed_turn_id: None,
                 last_notified_turn_id: None,
+                notified_turn_tokens: Vec::new(),
+                pending_terminal_alerts: Vec::new(),
                 updated_at_ms: now_ms,
             };
             store.update_session(&key_clone, default, &mut |record| {
@@ -674,6 +679,27 @@ impl Messenger for MatrixMessenger {
             })?;
             let response = room
                 .send(RoomMessageEventContent::text_plain(body))
+                .await
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            Ok(response.response.event_id.to_string())
+        })
+    }
+
+    fn send_message_with_txn_id<'a>(
+        &'a self,
+        room_id: &'a str,
+        body: &'a str,
+        txn_id: &'a str,
+    ) -> BoxFuture<'a, Result<String, MessengerError>> {
+        Box::pin(async move {
+            let parsed_id = RoomId::parse(room_id)
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            let room = self.client.get_room(&parsed_id).ok_or_else(|| {
+                MessengerError::OperationFailed(format!("room not found: {room_id}"))
+            })?;
+            let response = room
+                .send(RoomMessageEventContent::text_plain(body))
+                .with_transaction_id(OwnedTransactionId::from(txn_id))
                 .await
                 .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
             Ok(response.response.event_id.to_string())

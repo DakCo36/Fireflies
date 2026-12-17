@@ -119,6 +119,18 @@ pub trait Messenger: Send + Sync {
         body: &'a str,
     ) -> BoxFuture<'a, Result<String, MessengerError>>;
 
+    /// Sends a plain-text message using an explicit idempotent transaction ID so retries after
+    /// transient failures or marker-persistence errors never duplicate messages.
+    fn send_message_with_txn_id<'a>(
+        &'a self,
+        room_id: &'a str,
+        body: &'a str,
+        txn_id: &'a str,
+    ) -> BoxFuture<'a, Result<String, MessengerError>> {
+        let _ = txn_id;
+        self.send_message(room_id, body)
+    }
+
     /// Replaces an existing message identified by `target_event_id` in `room_id`.
     fn edit_message<'a>(
         &'a self,

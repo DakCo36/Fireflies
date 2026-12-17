@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dalkie_core::config::Config;
 use dalkie_core::domain::{
-    AgentEvent, AgentEventKind, AgentKind, SessionKey, SessionRecord, SessionState,
+    AgentEvent, AgentEventKind, AgentKind, PendingTerminalAlert, SessionKey, SessionRecord,
+    SessionState,
 };
 use dalkie_core::ipc::{
     IpcError, IpcRequest, IpcResponse, LocalIpcServer, MAX_IPC_FRAME_BYTES, read_frame, write_frame,
@@ -18,12 +19,13 @@ use tracing::{debug, info, warn};
 
 use crate::adapters::AdapterRegistry;
 use crate::matrix::{MatrixError, RoomProvisioner};
-use crate::notifications::{NotificationCoordinator, NotificationOutcome};
+use crate::notifications::{NotificationCoordinator, NotificationOutcome, RecordedEventTransition};
 use crate::store::{SessionStore, StoreError};
 
 const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STATUS_SESSIONS: usize = 128;
 const MAX_CONCURRENT_BLOCKING_IPC: usize = 16;
+const MAX_PENDING_TERMINAL_ALERTS: usize = 32;
 
 /// Core request processor coordinating session registration, adapter dispatch, and status queries.
 pub struct DaemonCore {
@@ -112,9 +114,12 @@ impl DaemonCore {
                     space_linked: false,
                     status: item.status,
                     active_turn_id: None,
+                    turn_generation: 0,
                     progress_event_id: None,
                     last_completed_turn_id: None,
                     last_notified_turn_id: None,
+                    notified_turn_tokens: Vec::new(),
+                    pending_terminal_alerts: Vec::new(),
                     updated_at_ms: item_updated_at,
                 };
                 let item_cwd = item.cwd;
@@ -193,16 +198,23 @@ impl DaemonCore {
             event.agent,
             event.session_id.clone(),
         );
-        if let Err(err) = self.record_agent_event(event.clone()) {
-            return IpcResponse::Error {
-                message: err.to_string(),
-            };
-        }
+        let transition = match record_agent_event_in_store(
+            self.store.as_ref(),
+            &self.config.machine_id,
+            event.clone(),
+        ) {
+            Ok(transition) => transition,
+            Err(err) => {
+                return IpcResponse::Error {
+                    message: err.to_string(),
+                };
+            }
+        };
         if let Some(notifier) = self.notifier.as_ref().map(Arc::clone)
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             handle.spawn(async move {
-                if let Err(err) = notifier.notify(&key, &event).await {
+                if let Err(err) = notifier.notify_transition(&key, &event, &transition).await {
                     warn!(
                         session = %key.storage_key(),
                         error = %err,
@@ -227,13 +239,15 @@ impl DaemonCore {
         let store = Arc::clone(&self.store);
         let machine_id = self.config.machine_id.clone();
         let event_for_store = event.clone();
-        tokio::task::spawn_blocking(move || {
+        let transition = tokio::task::spawn_blocking(move || {
             record_agent_event_in_store(store.as_ref(), &machine_id, event_for_store)
         })
         .await
         .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
         if let Some(notifier) = &self.notifier {
-            let outcome = notifier.notify(&key, &event).await?;
+            let outcome = notifier
+                .notify_transition(&key, &event, &transition)
+                .await?;
             return Ok(Some(outcome));
         }
         Ok(None)
@@ -241,7 +255,8 @@ impl DaemonCore {
 
     /// Registers or updates a tracked session record atomically from an [`AgentEvent`].
     pub fn record_agent_event(&self, event: AgentEvent) -> Result<(), StoreError> {
-        record_agent_event_in_store(self.store.as_ref(), &self.config.machine_id, event)
+        record_agent_event_in_store(self.store.as_ref(), &self.config.machine_id, event)?;
+        Ok(())
     }
 }
 
@@ -249,8 +264,8 @@ fn record_agent_event_in_store(
     store: &dyn SessionStore,
     machine_id: &str,
     event: AgentEvent,
-) -> Result<(), StoreError> {
-    let key = SessionKey::new(machine_id, event.agent, event.session_id);
+) -> Result<RecordedEventTransition, StoreError> {
+    let key = SessionKey::new(machine_id, event.agent, event.session_id.clone());
     let default = SessionRecord {
         key: key.clone(),
         cwd: event.cwd.clone(),
@@ -258,93 +273,143 @@ fn record_agent_event_in_store(
         space_linked: false,
         status: SessionState::Idle,
         active_turn_id: None,
+        turn_generation: 0,
         progress_event_id: None,
         last_completed_turn_id: None,
         last_notified_turn_id: None,
+        notified_turn_tokens: Vec::new(),
+        pending_terminal_alerts: Vec::new(),
         updated_at_ms: event.occurred_at_ms,
     };
+
+    let mut accepted = false;
+    let mut observed_generation = 0u64;
+    let mut observed_turn_token = None;
 
     store.update_session(&key, default, &mut |record| {
         let previous_updated_at = record.updated_at_ms;
         let is_fresh = event.occurred_at_ms >= previous_updated_at;
-        let ignored_terminal = matches!(
-            event.kind,
-            AgentEventKind::TurnCompleted
-                | AgentEventKind::TurnFailed
-                | AgentEventKind::TurnInterrupted
-        ) && matches!(
-            (event.turn_id.as_deref(), record.active_turn_id.as_deref()),
-            (Some(incoming), Some(active)) if incoming != active
-        );
-        if !ignored_terminal {
-            if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
-                record.cwd = event.cwd.clone();
+        let terminal_state = match event.kind {
+            AgentEventKind::TurnCompleted => Some(SessionState::Completed),
+            AgentEventKind::TurnFailed => Some(SessionState::Failed),
+            AgentEventKind::TurnInterrupted => Some(SessionState::Interrupted),
+            _ => None,
+        };
+
+        if let Some(state) = terminal_state {
+            accepted = apply_terminal_transition(record, &event, is_fresh, state);
+            if accepted {
+                if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
+                    record.cwd = event.cwd.clone();
+                }
+                record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
             }
-            record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
+            observed_generation = record.turn_generation;
+            observed_turn_token = record.active_turn_id.clone();
+            return;
         }
+
+        if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
+            record.cwd = event.cwd.clone();
+        }
+        record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
 
         match event.kind {
             AgentEventKind::SessionStart => {
-                if is_fresh
-                    && (record.status == SessionState::Completed
-                        || record.status == SessionState::Failed
-                        || record.status == SessionState::Interrupted)
-                {
-                    record.status = SessionState::Idle;
+                if is_fresh {
+                    if matches!(
+                        record.status,
+                        SessionState::Completed | SessionState::Failed | SessionState::Interrupted
+                    ) {
+                        record.status = SessionState::Idle;
+                    }
+                    accepted = true;
                 }
             }
             AgentEventKind::SessionEnd => {
                 if is_fresh {
                     record.status = SessionState::Idle;
                     record.active_turn_id = None;
+                    record.progress_event_id = None;
+                    accepted = true;
                 }
             }
-            AgentEventKind::TurnStarted
-            | AgentEventKind::ToolStarted
-            | AgentEventKind::ToolFinished => {
+            AgentEventKind::TurnStarted => {
                 if is_fresh {
                     record.status = SessionState::Running;
-                    if let Some(turn_id) = &event.turn_id {
-                        if record.active_turn_id.as_deref() != Some(turn_id.as_str()) {
-                            record.progress_event_id = None;
+                    match &event.turn_id {
+                        Some(turn_id) => {
+                            if record.active_turn_id.as_deref() != Some(turn_id.as_str()) {
+                                record.turn_generation = record.turn_generation.saturating_add(1);
+                                record.progress_event_id = None;
+                                record.active_turn_id = Some(turn_id.clone());
+                            }
                         }
-                        record.active_turn_id = Some(turn_id.clone());
+                        None => {
+                            record.turn_generation = record.turn_generation.saturating_add(1);
+                            record.progress_event_id = None;
+                            record.active_turn_id = Some(format!("gen:{}", record.turn_generation));
+                        }
                     }
+                    accepted = true;
+                }
+            }
+            AgentEventKind::ToolStarted | AgentEventKind::ToolFinished => {
+                if is_fresh {
+                    record.status = SessionState::Running;
+                    bind_active_turn(record, event.turn_id.as_deref());
+                    accepted = true;
                 }
             }
             AgentEventKind::ApprovalRequested => {
                 if is_fresh {
                     record.status = SessionState::WaitingApproval;
-                    if let Some(turn_id) = &event.turn_id {
-                        if record.active_turn_id.as_deref() != Some(turn_id.as_str()) {
-                            record.progress_event_id = None;
-                        }
-                        record.active_turn_id = Some(turn_id.clone());
-                    }
+                    bind_active_turn(record, event.turn_id.as_deref());
+                    accepted = true;
                 }
             }
-            AgentEventKind::TurnCompleted => {
-                apply_terminal_transition(
-                    record,
-                    &event.turn_id,
-                    is_fresh,
-                    SessionState::Completed,
-                );
+            AgentEventKind::TurnCompleted
+            | AgentEventKind::TurnFailed
+            | AgentEventKind::TurnInterrupted => unreachable!(),
+        }
+
+        observed_generation = record.turn_generation;
+        observed_turn_token = record.active_turn_id.clone();
+    })?;
+
+    Ok(RecordedEventTransition {
+        accepted,
+        turn_generation: observed_generation,
+        active_turn_token: observed_turn_token,
+    })
+}
+
+fn bind_active_turn(record: &mut SessionRecord, incoming_turn_id: Option<&str>) {
+    match incoming_turn_id {
+        Some(turn_id) => {
+            if record.active_turn_id.as_deref() == Some(turn_id) {
+                return;
             }
-            AgentEventKind::TurnFailed => {
-                apply_terminal_transition(record, &event.turn_id, is_fresh, SessionState::Failed);
+            if record
+                .active_turn_id
+                .as_deref()
+                .is_some_and(|active| active.starts_with("gen:"))
+            {
+                record.active_turn_id = Some(turn_id.to_owned());
+                return;
             }
-            AgentEventKind::TurnInterrupted => {
-                apply_terminal_transition(
-                    record,
-                    &event.turn_id,
-                    is_fresh,
-                    SessionState::Interrupted,
-                );
+            record.turn_generation = record.turn_generation.saturating_add(1);
+            record.progress_event_id = None;
+            record.active_turn_id = Some(turn_id.to_owned());
+        }
+        None => {
+            if record.active_turn_id.is_none() {
+                record.turn_generation = record.turn_generation.saturating_add(1);
+                record.progress_event_id = None;
+                record.active_turn_id = Some(format!("gen:{}", record.turn_generation));
             }
         }
-    })?;
-    Ok(())
+    }
 }
 
 /// Runs the local IPC daemon loop until `shutdown` signals `true`.
@@ -516,25 +581,99 @@ async fn handle_connection(
 
 fn apply_terminal_transition(
     record: &mut SessionRecord,
-    event_turn_id: &Option<String>,
+    event: &AgentEvent,
     is_fresh: bool,
     terminal_state: SessionState,
-) {
-    match (event_turn_id.as_deref(), record.active_turn_id.as_deref()) {
-        (Some(incoming), Some(active)) if incoming != active => return,
-        (Some(_), Some(_)) => {}
-        _ if !is_fresh => return,
+) -> bool {
+    match (event.turn_id.as_deref(), record.active_turn_id.as_deref()) {
+        (Some(incoming), Some(active)) if !active.starts_with("gen:") && incoming != active => {
+            return false;
+        }
+        (Some(incoming), Some(active)) if !active.starts_with("gen:") && incoming == active => {}
+        _ if !is_fresh => return false,
+        (None, None)
+            if matches!(
+                record.status,
+                SessionState::Completed | SessionState::Failed | SessionState::Interrupted
+            ) =>
+        {
+            return false;
+        }
         _ => {}
     }
 
-    record.status = terminal_state;
-    if let Some(turn_id) = event_turn_id
-        .clone()
-        .or_else(|| record.active_turn_id.take())
-    {
-        record.last_completed_turn_id = Some(turn_id);
+    let turn_token = match (&event.turn_id, &record.active_turn_id) {
+        (Some(tid), _) => tid.clone(),
+        (None, Some(active)) => active.clone(),
+        (None, None) => {
+            record.turn_generation = record.turn_generation.saturating_add(1);
+            format!("gen:{}", record.turn_generation)
+        }
+    };
+
+    let already_known = record.notified_turn_tokens.iter().any(|t| t == &turn_token)
+        || record
+            .pending_terminal_alerts
+            .iter()
+            .any(|a| a.turn_token == turn_token)
+        || record.last_notified_turn_id.as_deref() == Some(turn_token.as_str());
+
+    if already_known && record.active_turn_id.as_deref() != Some(turn_token.as_str()) {
+        return false;
     }
+
+    let captured_progress = record.progress_event_id.take();
+    let effective_cwd =
+        if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
+            event.cwd.clone()
+        } else {
+            record.cwd.clone()
+        };
+
+    record.status = terminal_state;
+    record.last_completed_turn_id = Some(turn_token.clone());
     record.active_turn_id = None;
+
+    if !already_known {
+        let txn_id = terminal_txn_id(
+            &record.key.storage_key(),
+            record.turn_generation,
+            &turn_token,
+        );
+        record.pending_terminal_alerts.push(PendingTerminalAlert {
+            turn_token,
+            txn_id,
+            state: terminal_state,
+            cwd: effective_cwd,
+            summary: event.summary.clone(),
+            progress_event_id: captured_progress,
+            tool_name: event.tool_name.clone(),
+        });
+        if record.pending_terminal_alerts.len() > MAX_PENDING_TERMINAL_ALERTS {
+            let overflow = record.pending_terminal_alerts.len() - MAX_PENDING_TERMINAL_ALERTS;
+            record.pending_terminal_alerts.drain(0..overflow);
+        }
+    }
+
+    true
+}
+
+fn terminal_txn_id(storage_key: &str, generation: u64, turn_token: &str) -> String {
+    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    for part in [
+        storage_key.as_bytes(),
+        &generation.to_le_bytes(),
+        turn_token.as_bytes(),
+    ] {
+        for &byte in part {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("dalkie-term-{generation}-{hash:032x}")
 }
 
 fn fit_status_response(
