@@ -10,12 +10,14 @@ use dalkie_core::domain::{
 use dalkie_core::ipc::{
     IpcError, IpcRequest, IpcResponse, LocalIpcServer, MAX_IPC_FRAME_BYTES, read_frame, write_frame,
 };
+use dalkie_core::ports::Messenger;
 use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use crate::adapters::AdapterRegistry;
+use crate::matrix::{MatrixError, RoomProvisioner};
 use crate::store::{SessionStore, StoreError};
 
 const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,10 +29,11 @@ pub struct DaemonCore {
     config: Config,
     store: Arc<dyn SessionStore>,
     adapters: Arc<AdapterRegistry>,
+    provisioner: Option<Arc<RoomProvisioner>>,
 }
 
 impl DaemonCore {
-    /// Creates a new daemon core with default built-in agent adapters.
+    /// Creates a new daemon core with default built-in agent adapters and no attached messenger.
     pub fn new(config: Config, store: Arc<dyn SessionStore>) -> Self {
         Self::with_adapters(config, store, Arc::new(AdapterRegistry::with_defaults()))
     }
@@ -45,7 +48,17 @@ impl DaemonCore {
             config,
             store,
             adapters,
+            provisioner: None,
         }
+    }
+
+    /// Attaches a [`Messenger`] backend so sessions automatically provision Matrix Spaces and Rooms.
+    pub fn with_messenger(mut self, messenger: Arc<dyn Messenger>) -> Self {
+        self.provisioner = Some(Arc::new(RoomProvisioner::new(
+            Arc::clone(&self.store),
+            messenger,
+        )));
+        self
     }
 
     /// Returns a reference to the active daemon configuration.
@@ -162,12 +175,57 @@ impl DaemonCore {
     }
 
     fn apply_event(&self, event: AgentEvent) -> IpcResponse {
-        match self.record_agent_event(event) {
-            Ok(()) => IpcResponse::Accepted,
-            Err(err) => IpcResponse::Error {
+        let key = SessionKey::new(
+            &self.config.machine_id,
+            event.agent,
+            event.session_id.clone(),
+        );
+        let cwd = event.cwd.clone();
+        let occurred_at_ms = event.occurred_at_ms;
+        if let Err(err) = self.record_agent_event(event) {
+            return IpcResponse::Error {
                 message: err.to_string(),
-            },
+            };
         }
+        if let Some(provisioner) = self.provisioner.as_ref().map(Arc::clone)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                if let Err(err) = provisioner
+                    .ensure_room_for_session(&key, &cwd, occurred_at_ms)
+                    .await
+                {
+                    warn!(
+                        session = %key.storage_key(),
+                        error = %err,
+                        "background Matrix room provisioning failed; session remains tracked locally"
+                    );
+                }
+            });
+        }
+        IpcResponse::Accepted
+    }
+
+    /// Persists an [`AgentEvent`] and awaits Matrix Room provisioning when a messenger is attached.
+    pub async fn process_event_sync(
+        &self,
+        event: AgentEvent,
+    ) -> Result<Option<String>, MatrixError> {
+        let key = SessionKey::new(
+            &self.config.machine_id,
+            event.agent,
+            event.session_id.clone(),
+        );
+        let cwd = event.cwd.clone();
+        let occurred_at_ms = event.occurred_at_ms;
+        self.record_agent_event(event)?;
+        if let Some(provisioner) = &self.provisioner {
+            let room_id = provisioner
+                .ensure_room_for_session(&key, &cwd, occurred_at_ms)
+                .await?;
+            return Ok(Some(room_id));
+        }
+        Ok(None)
     }
 
     /// Registers or updates a tracked session record atomically from an [`AgentEvent`].

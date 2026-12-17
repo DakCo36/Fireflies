@@ -1,0 +1,653 @@
+//! Matrix E2EE client integration, session credential persistence, Space/Room
+//! provisioning, and deterministic naming helpers.
+
+pub mod fake;
+
+use std::env;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use dalkie_core::config::Config;
+use dalkie_core::domain::{SessionKey, SessionRecord, SessionState};
+use dalkie_core::ports::{BoxFuture, Messenger, MessengerError};
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::ruma::api::client::room::create_room::v3::{
+    CreationContent, Request as CreateRoomRequest, RoomPreset,
+};
+use matrix_sdk::ruma::events::InitialStateEvent;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+use matrix_sdk::ruma::events::room::message::{ReplacementMetadata, RoomMessageEventContent};
+use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
+use matrix_sdk::ruma::room::RoomType;
+use matrix_sdk::ruma::{DeviceId, EventId, OwnedDeviceId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::store::RoomLoadSettings;
+use matrix_sdk::{Client, SessionMeta, SessionTokens};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::Mutex;
+use tracing::warn;
+
+use crate::store::{SessionStore, StoreError};
+
+const ENV_MATRIX_PASSWORD: &str = "DALKIE_MATRIX_PASSWORD";
+const ENV_MATRIX_ACCESS_TOKEN: &str = "DALKIE_MATRIX_ACCESS_TOKEN";
+const ENV_MATRIX_DEVICE_ID: &str = "DALKIE_MATRIX_DEVICE_ID";
+const ENV_MATRIX_STORE_PASSPHRASE: &str = "DALKIE_MATRIX_STORE_PASSPHRASE";
+const SESSION_FILE_NAME: &str = "session.json";
+const SHORT_SESSION_PREFIX_LEN: usize = 8;
+
+static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Errors returned when initializing Matrix credentials or provisioning Spaces/Rooms.
+#[derive(Debug, Error)]
+pub enum MatrixError {
+    /// Required Matrix configuration field or secret environment variable was missing.
+    #[error("missing Matrix configuration: {0}")]
+    MissingConfig(&'static str),
+
+    /// Persisted Matrix session does not match the configured homeserver or account.
+    #[error("persisted Matrix session mismatch: {0}")]
+    SessionMismatch(String),
+
+    /// Invalid Matrix identifier (user ID, room ID, or device ID).
+    #[error("invalid Matrix identifier `{value}`: {reason}")]
+    InvalidIdentifier { value: String, reason: String },
+
+    /// Failed to persist or load the Matrix session file.
+    #[error("Matrix session I/O error at `{path}`: {source}")]
+    SessionIo {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// Matrix SDK client error.
+    #[error("Matrix SDK error: {0}")]
+    Sdk(String),
+
+    /// Local session store error during Room provisioning.
+    #[error("session store error: {0}")]
+    Store(#[from] StoreError),
+
+    /// Messenger transport error during Room provisioning.
+    #[error("messenger error: {0}")]
+    Messenger(#[from] MessengerError),
+}
+
+/// Persisted Matrix login session restored across daemon restarts to preserve E2EE device identity.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedMatrixSession {
+    pub homeserver_url: String,
+    pub user_id: String,
+    pub device_id: String,
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+}
+
+impl fmt::Debug for PersistedMatrixSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersistedMatrixSession")
+            .field("homeserver_url", &self.homeserver_url)
+            .field("user_id", &self.user_id)
+            .field("device_id", &self.device_id)
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl PersistedMatrixSession {
+    /// Loads a previously persisted Matrix session JSON file from `path`.
+    pub fn load(path: &Path) -> Result<Option<Self>, MatrixError> {
+        let raw = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(MatrixError::SessionIo {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+        let session: Self = serde_json::from_str(&raw).map_err(|err| MatrixError::SessionIo {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidData, err),
+        })?;
+        Ok(Some(session))
+    }
+
+    /// Verifies that this persisted session matches the expected homeserver URL and Matrix user ID.
+    pub fn validate_matches(
+        &self,
+        expected_homeserver: &str,
+        expected_user_id: &str,
+    ) -> Result<(), MatrixError> {
+        if self.homeserver_url.trim_end_matches('/') != expected_homeserver.trim_end_matches('/') {
+            return Err(MatrixError::SessionMismatch(format!(
+                "persisted homeserver `{}` does not match configured `{expected_homeserver}`",
+                self.homeserver_url
+            )));
+        }
+        if self.user_id != expected_user_id {
+            return Err(MatrixError::SessionMismatch(format!(
+                "persisted user `{}` does not match configured `{expected_user_id}`",
+                self.user_id
+            )));
+        }
+        if self.device_id.trim().is_empty() {
+            return Err(MatrixError::SessionMismatch(
+                "persisted Matrix session has an empty device_id".to_owned(),
+            ));
+        }
+        if self.access_token.trim().is_empty() {
+            return Err(MatrixError::SessionMismatch(
+                "persisted Matrix session has an empty access_token".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Atomically persists the session file with private (`0600`) permissions on Unix.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), MatrixError> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure_private_dir(parent).map_err(|source| MatrixError::SessionIo {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+
+        let payload = serde_json::to_vec_pretty(self).map_err(|err| MatrixError::SessionIo {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidData, err),
+        })?;
+
+        let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".session.{}.{}.tmp", std::process::id(), seq));
+
+        let res = (|| -> io::Result<()> {
+            let mut file = create_private_file(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+            fs::rename(&tmp_path, path)?;
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+            Ok(())
+        })();
+
+        if let Err(source) = res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(MatrixError::SessionIo {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Converts this persisted payload into a `matrix-sdk` [`MatrixSession`].
+    pub fn to_sdk_session(&self) -> Result<MatrixSession, MatrixError> {
+        let user_id: OwnedUserId =
+            self.user_id
+                .parse()
+                .map_err(|err| MatrixError::InvalidIdentifier {
+                    value: self.user_id.clone(),
+                    reason: format!("{err}"),
+                })?;
+        let device_id: OwnedDeviceId = self.device_id.as_str().into();
+        Ok(MatrixSession {
+            meta: SessionMeta { user_id, device_id },
+            tokens: SessionTokens {
+                access_token: self.access_token.clone(),
+                refresh_token: self.refresh_token.clone(),
+            },
+        })
+    }
+}
+
+#[cfg(unix)]
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Returns the deterministic Matrix Space display name for a host machine.
+pub fn machine_space_name(machine_id: &str) -> String {
+    format!("Dalkie · {machine_id}")
+}
+
+/// Returns a deterministic Matrix Room display name distinguishing same-named projects across sessions.
+pub fn session_room_name(key: &SessionKey, cwd: &str) -> String {
+    let project = Path::new(cwd)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("session");
+    let short_id: String = key
+        .session_id
+        .chars()
+        .take(SHORT_SESSION_PREFIX_LEN)
+        .collect();
+    format!("{project} ({} · {short_id})", key.agent)
+}
+
+/// Coordinates idempotent, concurrency-safe Matrix Space and session Room provisioning.
+pub struct RoomProvisioner {
+    store: Arc<dyn SessionStore>,
+    messenger: Arc<dyn Messenger>,
+    provision_lock: Mutex<()>,
+}
+
+impl RoomProvisioner {
+    /// Creates a new [`RoomProvisioner`] backed by `store` and `messenger`.
+    pub fn new(store: Arc<dyn SessionStore>, messenger: Arc<dyn Messenger>) -> Self {
+        Self {
+            store,
+            messenger,
+            provision_lock: Mutex::new(()),
+        }
+    }
+
+    /// Ensures the machine Space and private session Room exist and are persisted atomically.
+    ///
+    /// Serializes concurrent calls so two rapid events for the same new session never create
+    /// duplicate Matrix Rooms, and offloads blocking store I/O off async worker threads.
+    pub async fn ensure_room_for_session(
+        &self,
+        key: &SessionKey,
+        cwd: &str,
+        now_ms: u64,
+    ) -> Result<String, MatrixError> {
+        if let Some(room_id) = self.lookup_existing_room(key).await? {
+            return Ok(room_id);
+        }
+
+        let _guard = self.provision_lock.lock().await;
+
+        if let Some(room_id) = self.lookup_existing_room(key).await? {
+            return Ok(room_id);
+        }
+
+        let space_id = match self.lookup_machine_space(&key.machine_id).await? {
+            Some(existing_space) => existing_space,
+            None => {
+                let created_space = self.messenger.ensure_machine_space(&key.machine_id).await?;
+                let store = Arc::clone(&self.store);
+                let machine_id = key.machine_id.clone();
+                let space_clone = created_space.clone();
+                tokio::task::spawn_blocking(move || {
+                    store.set_machine_space(&machine_id, &space_clone)
+                })
+                .await
+                .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+                created_space
+            }
+        };
+
+        let room_id = self
+            .messenger
+            .ensure_session_room(&space_id, key, cwd)
+            .await?;
+
+        let store = Arc::clone(&self.store);
+        let key_clone = key.clone();
+        let cwd_owned = cwd.to_owned();
+        let room_clone = room_id.clone();
+        let persisted_room = tokio::task::spawn_blocking(move || {
+            let default = SessionRecord {
+                key: key_clone.clone(),
+                cwd: cwd_owned.clone(),
+                room_id: Some(room_clone.clone()),
+                status: SessionState::Idle,
+                active_turn_id: None,
+                progress_event_id: None,
+                last_completed_turn_id: None,
+                updated_at_ms: now_ms,
+            };
+            store.update_session(&key_clone, default, &mut |record| {
+                if record.cwd.trim().is_empty() && !cwd_owned.trim().is_empty() {
+                    record.cwd = cwd_owned.clone();
+                }
+                if record.room_id.is_none() {
+                    record.room_id = Some(room_clone.clone());
+                }
+            })
+        })
+        .await
+        .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+
+        Ok(persisted_room.room_id.unwrap_or(room_id))
+    }
+
+    async fn lookup_existing_room(&self, key: &SessionKey) -> Result<Option<String>, MatrixError> {
+        let store = Arc::clone(&self.store);
+        let key = key.clone();
+        let existing = tokio::task::spawn_blocking(move || store.get_session(&key))
+            .await
+            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+        Ok(existing.and_then(|rec| rec.room_id))
+    }
+
+    async fn lookup_machine_space(&self, machine_id: &str) -> Result<Option<String>, MatrixError> {
+        let store = Arc::clone(&self.store);
+        let machine_id = machine_id.to_owned();
+        tokio::task::spawn_blocking(move || store.get_machine_space(&machine_id))
+            .await
+            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))?
+            .map_err(MatrixError::from)
+    }
+}
+
+/// Production [`Messenger`] backed by `matrix-sdk` with persistent SQLite E2EE crypto store.
+pub struct MatrixMessenger {
+    client: Client,
+    allowed_users: Vec<OwnedUserId>,
+}
+
+impl MatrixMessenger {
+    /// Connects to the configured Matrix homeserver, restoring a persisted session when available
+    /// or logging in via environment credentials and persisting the resulting session at `0600`.
+    pub async fn connect(config: &Config) -> Result<Self, MatrixError> {
+        let homeserver_url = config
+            .matrix
+            .homeserver_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(MatrixError::MissingConfig("matrix.homeserver_url"))?;
+        let user_id_str = config
+            .matrix
+            .user_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(MatrixError::MissingConfig("matrix.user_id"))?;
+
+        let allowed_users = parse_user_ids(&config.matrix.allowed_users)?;
+        let crypto_dir = config.resolved_crypto_store_path();
+        ensure_private_dir(&crypto_dir).map_err(|source| MatrixError::SessionIo {
+            path: crypto_dir.clone(),
+            source,
+        })?;
+        let session_path = crypto_dir.join(SESSION_FILE_NAME);
+        let store_passphrase = env::var(ENV_MATRIX_STORE_PASSPHRASE)
+            .ok()
+            .filter(|s| !s.is_empty());
+
+        let client = Client::builder()
+            .homeserver_url(homeserver_url)
+            .sqlite_store(&crypto_dir, store_passphrase.as_deref())
+            .build()
+            .await
+            .map_err(|err| MatrixError::Sdk(err.to_string()))?;
+
+        if let Some(persisted) = PersistedMatrixSession::load(&session_path)? {
+            persisted.validate_matches(homeserver_url, user_id_str)?;
+            let sdk_session = persisted.to_sdk_session()?;
+            client
+                .matrix_auth()
+                .restore_session(sdk_session, RoomLoadSettings::default())
+                .await
+                .map_err(|err| MatrixError::Sdk(err.to_string()))?;
+        } else if let (Ok(access_token), Ok(device_id)) = (
+            env::var(ENV_MATRIX_ACCESS_TOKEN),
+            env::var(ENV_MATRIX_DEVICE_ID),
+        ) && !access_token.is_empty()
+            && !device_id.is_empty()
+        {
+            let persisted = PersistedMatrixSession {
+                homeserver_url: homeserver_url.to_owned(),
+                user_id: user_id_str.to_owned(),
+                device_id,
+                access_token,
+                refresh_token: None,
+            };
+            let sdk_session = persisted.to_sdk_session()?;
+            client
+                .matrix_auth()
+                .restore_session(sdk_session, RoomLoadSettings::default())
+                .await
+                .map_err(|err| MatrixError::Sdk(err.to_string()))?;
+            persisted.save_atomic(&session_path)?;
+        } else {
+            let password = env::var(ENV_MATRIX_PASSWORD)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .ok_or(MatrixError::MissingConfig(
+                    "DALKIE_MATRIX_PASSWORD (or DALKIE_MATRIX_ACCESS_TOKEN + DALKIE_MATRIX_DEVICE_ID)",
+                ))?;
+            let device_display_name = config
+                .matrix
+                .device_name
+                .clone()
+                .unwrap_or_else(|| format!("Dalkie ({})", config.machine_id));
+            let response = client
+                .matrix_auth()
+                .login_username(user_id_str, &password)
+                .initial_device_display_name(&device_display_name)
+                .send()
+                .await
+                .map_err(|err| MatrixError::Sdk(err.to_string()))?;
+
+            let persisted = PersistedMatrixSession {
+                homeserver_url: homeserver_url.to_owned(),
+                user_id: response.user_id.to_string(),
+                device_id: response.device_id.to_string(),
+                access_token: response.access_token,
+                refresh_token: response.refresh_token,
+            };
+            persisted.save_atomic(&session_path)?;
+        }
+
+        Ok(Self {
+            client,
+            allowed_users,
+        })
+    }
+
+    /// Returns a clone of the underlying `matrix-sdk` [`Client`].
+    pub fn client(&self) -> Client {
+        self.client.clone()
+    }
+
+    /// Checks whether a sender's specific Matrix device is verified in the local E2EE crypto store.
+    pub async fn verify_device(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<bool, MessengerError> {
+        let device = self
+            .client
+            .encryption()
+            .get_device(user_id, device_id)
+            .await
+            .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+        Ok(device.is_some_and(|dev| dev.is_verified()))
+    }
+}
+
+fn parse_user_ids(raw: &[String]) -> Result<Vec<OwnedUserId>, MatrixError> {
+    raw.iter()
+        .map(|entry| {
+            entry
+                .parse::<OwnedUserId>()
+                .map_err(|err| MatrixError::InvalidIdentifier {
+                    value: entry.clone(),
+                    reason: format!("{err}"),
+                })
+        })
+        .collect()
+}
+
+impl Messenger for MatrixMessenger {
+    fn ensure_machine_space<'a>(
+        &'a self,
+        machine_id: &'a str,
+    ) -> BoxFuture<'a, Result<String, MessengerError>> {
+        Box::pin(async move {
+            let mut creation = CreationContent::new();
+            creation.room_type = Some(RoomType::Space);
+
+            let mut request = CreateRoomRequest::new();
+            request.name = Some(machine_space_name(machine_id));
+            request.preset = Some(RoomPreset::PrivateChat);
+            request.invite = self.allowed_users.clone();
+            request.creation_content = Some(
+                matrix_sdk::ruma::serde::Raw::new(&creation)
+                    .map_err(|err| MessengerError::OperationFailed(err.to_string()))?,
+            );
+
+            let room = self
+                .client
+                .create_room(request)
+                .await
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            Ok(room.room_id().to_string())
+        })
+    }
+
+    fn ensure_session_room<'a>(
+        &'a self,
+        space_id: &'a str,
+        key: &'a SessionKey,
+        cwd: &'a str,
+    ) -> BoxFuture<'a, Result<String, MessengerError>> {
+        Box::pin(async move {
+            let mut request = CreateRoomRequest::new();
+            request.name = Some(session_room_name(key, cwd));
+            request.topic = Some(format!(
+                "machine={} agent={} session={} cwd={}",
+                key.machine_id, key.agent, key.session_id, cwd
+            ));
+            request.preset = Some(RoomPreset::TrustedPrivateChat);
+            request.invite = self.allowed_users.clone();
+            request.initial_state = vec![
+                InitialStateEvent::with_empty_state_key(
+                    RoomEncryptionEventContent::with_recommended_defaults(),
+                )
+                .to_raw_any(),
+            ];
+
+            let room = self
+                .client
+                .create_room(request)
+                .await
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            let child_room_id = room.room_id().to_owned();
+
+            if let Ok(parsed_space_id) = RoomId::parse(space_id)
+                && let Some(space_room) = self.client.get_room(&parsed_space_id)
+                && let Some(server_name) = self
+                    .client
+                    .user_id()
+                    .map(|uid| uid.server_name().to_owned())
+            {
+                let child_content = SpaceChildEventContent::new(vec![server_name]);
+                if let Err(err) = space_room
+                    .send_state_event_for_key(&child_room_id, child_content)
+                    .await
+                {
+                    warn!(
+                        space_id,
+                        room_id = %child_room_id,
+                        error = %err,
+                        "created session room but failed to link m.space.child event"
+                    );
+                }
+            }
+
+            Ok(child_room_id.to_string())
+        })
+    }
+
+    fn set_typing<'a>(
+        &'a self,
+        room_id: &'a str,
+        typing: bool,
+    ) -> BoxFuture<'a, Result<(), MessengerError>> {
+        Box::pin(async move {
+            let parsed_id = RoomId::parse(room_id)
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            let room = self.client.get_room(&parsed_id).ok_or_else(|| {
+                MessengerError::OperationFailed(format!("room not found: {room_id}"))
+            })?;
+            room.typing_notice(typing)
+                .await
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))
+        })
+    }
+
+    fn send_message<'a>(
+        &'a self,
+        room_id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<String, MessengerError>> {
+        Box::pin(async move {
+            let parsed_id = RoomId::parse(room_id)
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            let room = self.client.get_room(&parsed_id).ok_or_else(|| {
+                MessengerError::OperationFailed(format!("room not found: {room_id}"))
+            })?;
+            let response = room
+                .send(RoomMessageEventContent::text_plain(body))
+                .await
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            Ok(response.response.event_id.to_string())
+        })
+    }
+
+    fn edit_message<'a>(
+        &'a self,
+        room_id: &'a str,
+        target_event_id: &'a str,
+        new_body: &'a str,
+    ) -> BoxFuture<'a, Result<(), MessengerError>> {
+        Box::pin(async move {
+            let parsed_room_id = RoomId::parse(room_id)
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            let parsed_event_id = EventId::parse(target_event_id)
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            let room = self.client.get_room(&parsed_room_id).ok_or_else(|| {
+                MessengerError::OperationFailed(format!("room not found: {room_id}"))
+            })?;
+            let replacement = RoomMessageEventContent::text_plain(new_body)
+                .make_replacement(ReplacementMetadata::new(parsed_event_id, None));
+            room.send(replacement)
+                .await
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            Ok(())
+        })
+    }
+}
