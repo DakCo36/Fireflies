@@ -18,27 +18,31 @@ use dalkie_core::domain::{InboundPrompt, SessionKey, SessionRecord, SessionState
 use dalkie_core::ports::{BoxFuture, Messenger, MessengerError};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
-use matrix_sdk::deserialized_responses::{EncryptionInfo, VerificationState};
-use matrix_sdk::event_handler::EventHandlerHandle;
-use matrix_sdk::room::Room;
+use matrix_sdk::deserialized_responses::{TimelineEvent, TimelineEventKind, VerificationState};
+use matrix_sdk::room::{MessagesOptions, Room};
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     CreationContent, Request as CreateRoomRequest, RoomPreset,
 };
 use matrix_sdk::ruma::api::client::typing::create_typing_event::v3::{
     Request as CreateTypingEventRequest, Typing, TypingInfo,
 };
-use matrix_sdk::ruma::events::InitialStateEvent;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::message::{
-    MessageType, OriginalSyncRoomMessageEvent, Relation, ReplacementMetadata,
-    RoomMessageEventContent,
+    MessageType, Relation, ReplacementMetadata, RoomMessageEventContent,
 };
 use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
+use matrix_sdk::ruma::events::{
+    AnyMessageLikeEvent, AnyTimelineEvent, InitialStateEvent, MessageLikeEvent,
+};
 use matrix_sdk::ruma::room::RoomType;
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{
-    DeviceId, EventId, OwnedDeviceId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+    DeviceId, EventId, OwnedDeviceId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+    uint,
 };
 use matrix_sdk::store::RoomLoadSettings;
+use matrix_sdk::sync::SyncResponse;
 use matrix_sdk::{Client, RoomState, SessionMeta, SessionTokens};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -60,10 +64,21 @@ const SHORT_SESSION_PREFIX_LEN: usize = 8;
 const MATRIX_TYPING_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_SYNC_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_SYNC_BACKOFF: Duration = Duration::from_secs(60);
+const PENDING_UTD_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_INBOUND_PROMPTS: usize = 32;
 const PER_ROOM_INBOUND_QUEUE_CAPACITY: usize = 64;
+const MAX_PENDING_UTD_EVENTS: usize = 128;
+const MAX_GAP_RECOVERY_PAGES: usize = 10;
 
 type RoomQueueMap = Arc<Mutex<HashMap<String, mpsc::Sender<(InboundPrompt, u64)>>>>;
+
+struct PendingUtdEvent {
+    room_id: OwnedRoomId,
+    event_id: String,
+    raw_encrypted: Raw<OriginalSyncRoomEncryptedEvent>,
+    origin_server_ts_ms: u64,
+    received_at_ms: u64,
+}
 
 static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -663,9 +678,11 @@ impl MatrixMessenger {
         Ok(device.is_some_and(|dev| dev.is_verified()))
     }
 
-    /// Runs an initial sync to advance past pre-startup history, registers a non-blocking E2EE
-    /// Room reply handler (preserving strict per-room FIFO ordering), and continuously syncs with
-    /// capped exponential backoff on transient errors until `shutdown` signals `true`.
+    /// Continuously syncs joined E2EE Matrix Rooms using `sync_once`, applying startup-timestamp
+    /// filtering even to the first sync batch, recovering limited-timeline gaps for mapped rooms
+    /// before advancing `next_batch`, re-attempting decryption of events whose Megolm room key
+    /// arrived after their initial sync, pre-validating events before queueing, and dispatching
+    /// verified prompts through non-blocking per-room FIFO workers until `shutdown` signals `true`.
     pub async fn run_inbound_sync(
         &self,
         dispatcher: Arc<InboundDispatcher>,
@@ -676,115 +693,14 @@ impl MatrixMessenger {
             return Ok(());
         }
 
-        let mut next_batch = {
-            let mut backoff = INITIAL_SYNC_BACKOFF;
-            loop {
-                let sync_once: BoxFuture<'_, _> =
-                    Box::pin(self.client.sync_once(SyncSettings::default()));
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            info!("stopping Matrix inbound sync before initial sync completed");
-                        }
-                        return Ok(());
-                    }
-                    res = sync_once => match res {
-                        Ok(initial) => break initial.next_batch,
-                        Err(err) => {
-                            warn!(
-                                error = %err,
-                                backoff_secs = backoff.as_secs(),
-                                "initial Matrix sync failed; retrying with backoff"
-                            );
-                            if sleep_until_shutdown(backoff, &mut shutdown).await {
-                                return Ok(());
-                            }
-                            backoff = (backoff * 2).min(MAX_SYNC_BACKOFF);
-                        }
-                    }
-                }
-            }
-        };
-
-        let own_user_id = self.client.user_id().map(ToOwned::to_owned);
         let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_PROMPTS));
         let room_queues: RoomQueueMap = Arc::new(Mutex::new(HashMap::new()));
-        let handler_shutdown = shutdown.clone();
-
-        let handle = self.client.add_event_handler(
-            move |ev: OriginalSyncRoomMessageEvent,
-                  room: Room,
-                  encryption_info: Option<EncryptionInfo>| {
-                let dispatcher = Arc::clone(&dispatcher);
-                let own_user_id = own_user_id.clone();
-                let permits = Arc::clone(&permits);
-                let room_queues = Arc::clone(&room_queues);
-                let handler_shutdown = handler_shutdown.clone();
-                async move {
-                    if *handler_shutdown.borrow() {
-                        return;
-                    }
-                    if room.state() != RoomState::Joined {
-                        return;
-                    }
-                    if own_user_id.as_deref() == Some(ev.sender.as_ref()) {
-                        return;
-                    }
-                    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
-                        return;
-                    }
-                    let MessageType::Text(text) = ev.content.msgtype else {
-                        return;
-                    };
-                    let body = if matches!(ev.content.relates_to, Some(Relation::Reply { .. })) {
-                        strip_reply_fallback(&text.body).to_owned()
-                    } else {
-                        text.body
-                    };
-                    let (encrypted, sender_verified, device_id) = match encryption_info {
-                        Some(info) => {
-                            let verified = info.verification_state == VerificationState::Verified
-                                && info.sender == ev.sender;
-                            (
-                                true,
-                                verified,
-                                info.sender_device.map(|dev| dev.to_string()),
-                            )
-                        }
-                        None => (false, false, None),
-                    };
-
-                    let room_id = room.room_id().to_string();
-                    let prompt = InboundPrompt {
-                        room_id: room_id.clone(),
-                        event_id: ev.event_id.to_string(),
-                        sender: ev.sender.to_string(),
-                        device_id,
-                        body,
-                        origin_server_ts_ms: u64::from(ev.origin_server_ts.get()),
-                        encrypted,
-                        sender_verified,
-                    };
-                    let received_at_ms = now_unix_ms();
-
-                    enqueue_room_prompt(
-                        &room_queues,
-                        room_id,
-                        prompt,
-                        received_at_ms,
-                        dispatcher,
-                        permits,
-                        handler_shutdown,
-                    )
-                    .await;
-                }
-            },
-        );
-        let _handler_guard = EventHandlerGuard::new(self.client.clone(), handle);
-
-        info!("starting Matrix E2EE inbound sync loop");
+        let mut pending_utd: Vec<PendingUtdEvent> = Vec::new();
+        let mut next_batch: Option<String> = None;
         let mut backoff = INITIAL_SYNC_BACKOFF;
         let mut was_disconnected = false;
+
+        info!("starting Matrix E2EE inbound sync loop");
 
         loop {
             if *shutdown.borrow() {
@@ -792,31 +708,25 @@ impl MatrixMessenger {
                 return Ok(());
             }
 
-            let sync_settings = SyncSettings::default().token(next_batch.clone());
+            let mut sync_settings = SyncSettings::default();
+            if let Some(ref token) = next_batch {
+                sync_settings = sync_settings.token(token.clone());
+            }
+            if !pending_utd.is_empty() {
+                sync_settings = sync_settings.timeout(PENDING_UTD_SYNC_TIMEOUT);
+            }
+
             let sync_step: BoxFuture<'_, _> = Box::pin(self.client.sync_once(sync_settings));
-            tokio::select! {
+            let response = tokio::select! {
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         info!("stopping Matrix inbound sync loop");
                         return Ok(());
                     }
+                    continue;
                 }
                 res = sync_step => match res {
-                    Ok(response) => {
-                        next_batch = response.next_batch;
-                        backoff = INITIAL_SYNC_BACKOFF;
-                        if was_disconnected {
-                            was_disconnected = false;
-                            if let Some(ref coord) = notifier {
-                                let coord = Arc::clone(coord);
-                                tokio::spawn(async move {
-                                    if let Err(err) = coord.sync_reconnected_sessions(now_unix_ms()).await {
-                                        warn!(error = %err, "post-reconnect Matrix notification sync failed");
-                                    }
-                                });
-                            }
-                        }
-                    }
+                    Ok(response) => response,
                     Err(err) => {
                         was_disconnected = true;
                         warn!(
@@ -829,33 +739,360 @@ impl MatrixMessenger {
                             return Ok(());
                         }
                         backoff = (backoff * 2).min(MAX_SYNC_BACKOFF);
+                        continue;
                     }
                 }
+            };
+
+            let batch_received_at_ms = now_unix_ms();
+
+            // Retry previously undecryptable events first now that `sync_once` has processed
+            // incoming `to_device` room keys, preserving chronological order before newer events.
+            self.retry_pending_utd_events(
+                &mut pending_utd,
+                batch_received_at_ms,
+                &dispatcher,
+                &room_queues,
+                &permits,
+                &shutdown,
+            )
+            .await;
+
+            // Process joined room timelines (including limited-timeline gap recovery for mapped
+            // local rooms) BEFORE advancing `next_batch`.
+            if let Err(err) = self
+                .process_sync_response(
+                    &response,
+                    next_batch.as_deref(),
+                    batch_received_at_ms,
+                    &mut pending_utd,
+                    &dispatcher,
+                    &room_queues,
+                    &permits,
+                    &shutdown,
+                )
+                .await
+            {
+                was_disconnected = true;
+                warn!(
+                    error = %err,
+                    backoff_secs = backoff.as_secs(),
+                    "failed to recover limited Matrix timeline before advancing cursor; retrying"
+                );
+                if sleep_until_shutdown(backoff, &mut shutdown).await {
+                    info!("stopping Matrix inbound sync loop during gap-recovery backoff");
+                    return Ok(());
+                }
+                backoff = (backoff * 2).min(MAX_SYNC_BACKOFF);
+                continue;
+            }
+
+            next_batch = Some(response.next_batch);
+            backoff = INITIAL_SYNC_BACKOFF;
+
+            if was_disconnected {
+                was_disconnected = false;
+                if let Some(ref coord) = notifier {
+                    let coord = Arc::clone(coord);
+                    tokio::spawn(async move {
+                        if let Err(err) = coord.sync_reconnected_sessions(now_unix_ms()).await {
+                            warn!(error = %err, "post-reconnect Matrix notification sync failed");
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_sync_response(
+        &self,
+        response: &SyncResponse,
+        since_token: Option<&str>,
+        received_at_ms: u64,
+        pending_utd: &mut Vec<PendingUtdEvent>,
+        dispatcher: &Arc<InboundDispatcher>,
+        room_queues: &RoomQueueMap,
+        permits: &Arc<Semaphore>,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<(), MatrixError> {
+        for (room_id, joined) in &response.rooms.joined {
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let Some(room) = self.client.get_room(room_id) else {
+                continue;
+            };
+            if room.state() != RoomState::Joined {
+                continue;
+            }
+            let room_id_str = room_id.to_string();
+            match dispatcher.is_mapped_local_room(&room_id_str).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    warn!(room_id = %room_id_str, error = %err, "failed to check local room mapping");
+                    continue;
+                }
+            }
+
+            let mut recovered_events: Vec<TimelineEvent> = Vec::new();
+            if joined.timeline.limited
+                && let Some(since) = since_token
+                && let Some(prev_batch) = joined.timeline.prev_batch.as_deref()
+            {
+                recovered_events = recover_limited_timeline_gap(
+                    &room,
+                    prev_batch,
+                    since,
+                    dispatcher.daemon_started_at_ms(),
+                    received_at_ms,
+                    dispatcher.stale_request_ttl_ms(),
+                )
+                .await?;
+            }
+
+            for timeline_event in recovered_events.iter().chain(joined.timeline.events.iter()) {
+                self.handle_timeline_event(
+                    room_id,
+                    timeline_event,
+                    received_at_ms,
+                    pending_utd,
+                    dispatcher,
+                    room_queues,
+                    permits,
+                    shutdown,
+                )
+                .await;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn retry_pending_utd_events(
+        &self,
+        pending_utd: &mut Vec<PendingUtdEvent>,
+        now_ms: u64,
+        dispatcher: &Arc<InboundDispatcher>,
+        room_queues: &RoomQueueMap,
+        permits: &Arc<Semaphore>,
+        shutdown: &watch::Receiver<bool>,
+    ) {
+        if pending_utd.is_empty() {
+            return;
+        }
+        let ttl_ms = dispatcher.stale_request_ttl_ms();
+        let started_ms = dispatcher.daemon_started_at_ms();
+        let previous = std::mem::take(pending_utd);
+        let mut still_pending = Vec::with_capacity(previous.len());
+
+        for entry in previous {
+            if *shutdown.borrow() {
+                return;
+            }
+            if entry.origin_server_ts_ms < started_ms
+                || now_ms.saturating_sub(entry.origin_server_ts_ms) > ttl_ms
+            {
+                continue;
+            }
+            let Some(room) = self.client.get_room(&entry.room_id) else {
+                continue;
+            };
+            if room.state() != RoomState::Joined {
+                continue;
+            }
+            match room.decrypt_event(&entry.raw_encrypted, None).await {
+                Ok(decrypted_event) => match decrypted_event.kind {
+                    TimelineEventKind::Decrypted(_) => {
+                        self.handle_timeline_event(
+                            &entry.room_id,
+                            &decrypted_event,
+                            entry.received_at_ms,
+                            &mut Vec::new(),
+                            dispatcher,
+                            room_queues,
+                            permits,
+                            shutdown,
+                        )
+                        .await;
+                    }
+                    TimelineEventKind::UnableToDecrypt { .. } => {
+                        still_pending.push(entry);
+                    }
+                    TimelineEventKind::PlainText { .. } => {}
+                },
+                Err(err) => {
+                    warn!(
+                        room_id = %entry.room_id,
+                        event_id = %entry.event_id,
+                        error = %err,
+                        "re-decryption attempt for pending UTD event failed"
+                    );
+                    still_pending.push(entry);
+                }
+            }
+        }
+        *pending_utd = still_pending;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_timeline_event(
+        &self,
+        room_id: &RoomId,
+        timeline_event: &TimelineEvent,
+        received_at_ms: u64,
+        pending_utd: &mut Vec<PendingUtdEvent>,
+        dispatcher: &Arc<InboundDispatcher>,
+        room_queues: &RoomQueueMap,
+        permits: &Arc<Semaphore>,
+        shutdown: &watch::Receiver<bool>,
+    ) {
+        match &timeline_event.kind {
+            TimelineEventKind::Decrypted(decrypted) => {
+                let Ok(AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomMessage(
+                    MessageLikeEvent::Original(ev),
+                ))) = decrypted.event.deserialize()
+                else {
+                    return;
+                };
+                if ev.room_id != room_id {
+                    return;
+                }
+                if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
+                    return;
+                }
+                let MessageType::Text(text) = ev.content.msgtype else {
+                    return;
+                };
+                let body = if matches!(ev.content.relates_to, Some(Relation::Reply { .. })) {
+                    strip_reply_fallback(&text.body).to_owned()
+                } else {
+                    text.body
+                };
+                let info = &decrypted.encryption_info;
+                let sender_verified = info.verification_state == VerificationState::Verified
+                    && info.sender == ev.sender;
+                let device_id = info.sender_device.as_ref().map(ToString::to_string);
+
+                let room_id_str = room_id.to_string();
+                let prompt = InboundPrompt {
+                    room_id: room_id_str.clone(),
+                    event_id: ev.event_id.to_string(),
+                    sender: ev.sender.to_string(),
+                    device_id,
+                    body,
+                    origin_server_ts_ms: u64::from(ev.origin_server_ts.get()),
+                    encrypted: true,
+                    sender_verified,
+                };
+
+                if dispatcher.pre_validate(&prompt, received_at_ms).is_some() {
+                    return;
+                }
+
+                enqueue_room_prompt(
+                    room_queues,
+                    room_id_str,
+                    prompt,
+                    received_at_ms,
+                    Arc::clone(dispatcher),
+                    Arc::clone(permits),
+                    shutdown.clone(),
+                )
+                .await;
+            }
+            TimelineEventKind::UnableToDecrypt { event, .. } => {
+                let raw_encrypted = event
+                    .clone()
+                    .cast_unchecked::<OriginalSyncRoomEncryptedEvent>();
+                let Ok(encrypted_ev) = raw_encrypted.deserialize() else {
+                    return;
+                };
+                let origin_ts_ms = u64::from(encrypted_ev.origin_server_ts.get());
+                let sender = encrypted_ev.sender.to_string();
+                if !dispatcher.is_potential_sender(&sender) {
+                    return;
+                }
+                if origin_ts_ms < dispatcher.daemon_started_at_ms()
+                    || received_at_ms.saturating_sub(origin_ts_ms)
+                        > dispatcher.stale_request_ttl_ms()
+                {
+                    return;
+                }
+                let event_id = encrypted_ev.event_id.to_string();
+                if pending_utd
+                    .iter()
+                    .any(|existing| existing.event_id == event_id)
+                {
+                    return;
+                }
+                if pending_utd.len() >= MAX_PENDING_UTD_EVENTS {
+                    pending_utd.remove(0);
+                }
+                pending_utd.push(PendingUtdEvent {
+                    room_id: room_id.to_owned(),
+                    event_id,
+                    raw_encrypted,
+                    origin_server_ts_ms: origin_ts_ms,
+                    received_at_ms,
+                });
+            }
+            TimelineEventKind::PlainText { .. } => {
+                // Unencrypted events can never pass E2EE validation; ignore before queueing.
             }
         }
     }
 }
 
-struct EventHandlerGuard {
-    client: Client,
-    handle: Option<EventHandlerHandle>,
-}
+async fn recover_limited_timeline_gap(
+    room: &Room,
+    prev_batch: &str,
+    since_token: &str,
+    daemon_started_at_ms: u64,
+    now_ms: u64,
+    stale_ttl_ms: u64,
+) -> Result<Vec<TimelineEvent>, MatrixError> {
+    let min_fresh_ts = daemon_started_at_ms.max(now_ms.saturating_sub(stale_ttl_ms));
+    let mut cursor = prev_batch.to_owned();
+    let mut pages_oldest_first: Vec<Vec<TimelineEvent>> = Vec::new();
 
-impl EventHandlerGuard {
-    fn new(client: Client, handle: EventHandlerHandle) -> Self {
-        Self {
-            client,
-            handle: Some(handle),
-        }
-    }
-}
+    for _ in 0..MAX_GAP_RECOVERY_PAGES {
+        let mut options = MessagesOptions::backward().from(cursor.as_str());
+        options.to = Some(since_token.to_owned());
+        options.limit = uint!(50);
 
-impl Drop for EventHandlerGuard {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            self.client.remove_event_handler(handle);
+        let page = room.messages(options).await.map_err(|err| {
+            MatrixError::Sdk(format!("limited-timeline pagination failed: {err}"))
+        })?;
+        if page.chunk.is_empty() {
+            break;
         }
+
+        let reached_stale = page
+            .chunk
+            .iter()
+            .filter_map(|ev| ev.timestamp.map(|ts| u64::from(ts.get())))
+            .any(|ts_ms| ts_ms < min_fresh_ts);
+
+        let mut chronological = page.chunk;
+        chronological.reverse();
+        pages_oldest_first.push(chronological);
+
+        if reached_stale {
+            break;
+        }
+        let Some(next_end) = page.end else {
+            break;
+        };
+        if next_end == cursor || next_end == since_token {
+            break;
+        }
+        cursor = next_end;
     }
+
+    pages_oldest_first.reverse();
+    Ok(pages_oldest_first.into_iter().flatten().collect())
 }
 
 async fn sleep_until_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
@@ -976,7 +1213,9 @@ fn spawn_room_worker(
                 break;
             }
             let (prompt, received_at_ms) = next;
-            let _ = dispatcher.handle_inbound(prompt, received_at_ms).await;
+            let _ = dispatcher
+                .handle_inbound_with_clock(prompt, received_at_ms, now_unix_ms)
+                .await;
             drop(permit);
         }
         let mut guard = queues_ref.lock().await;

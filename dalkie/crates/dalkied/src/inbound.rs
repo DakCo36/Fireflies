@@ -97,6 +97,81 @@ impl InboundDispatcher {
         self
     }
 
+    /// Returns the daemon startup epoch (ms) used to reject pre-startup messages.
+    pub fn daemon_started_at_ms(&self) -> u64 {
+        self.daemon_started_at_ms
+    }
+
+    /// Returns the configured maximum age (ms) for accepting inbound replies.
+    pub fn stale_request_ttl_ms(&self) -> u64 {
+        self.stale_request_ttl_ms
+    }
+
+    /// Returns whether `sender` is an allowlisted external user (not this daemon's own account).
+    pub fn is_potential_sender(&self, sender: &str) -> bool {
+        self.own_user_id.as_deref() != Some(sender) && self.allowed_users.contains(sender)
+    }
+
+    /// Checks whether `room_id` is currently mapped to a local session owned by this `machine_id`.
+    pub async fn is_mapped_local_room(&self, room_id: &str) -> Result<bool, String> {
+        Ok(self
+            .find_session_by_room(room_id)
+            .await?
+            .is_some_and(|rec| rec.key.machine_id == self.machine_id))
+    }
+
+    /// Runs pure event- and configuration-dependent validation gates synchronously before reserving
+    /// a per-room queue slot. Returns `Some(decision)` if the event must be ignored or rejected,
+    /// or `None` if it is eligible for queued room dispatch (where live device trust and delivery-
+    /// time TTL are still re-checked).
+    pub fn pre_validate(
+        &self,
+        prompt: &InboundPrompt,
+        received_at_ms: u64,
+    ) -> Option<InboundDecision> {
+        if self.own_user_id.as_deref() == Some(prompt.sender.as_str()) {
+            return Some(InboundDecision::IgnoredSelf);
+        }
+        if prompt.event_id.trim().is_empty() || prompt.body.trim().is_empty() {
+            return Some(InboundDecision::IgnoredEmpty);
+        }
+        if !prompt.encrypted {
+            warn!(event_id = %prompt.event_id, room_id = %prompt.room_id, "rejected unencrypted inbound message");
+            return Some(InboundDecision::RejectedUnencrypted);
+        }
+        if !self.allowed_users.contains(&prompt.sender) {
+            warn!(event_id = %prompt.event_id, sender = %prompt.sender, "rejected unauthorized sender");
+            return Some(InboundDecision::RejectedUnauthorizedUser);
+        }
+        if !prompt.sender_verified {
+            warn!(event_id = %prompt.event_id, sender = %prompt.sender, "rejected message without verified crypto state");
+            return Some(InboundDecision::RejectedUnverifiedDevice);
+        }
+        if prompt
+            .device_id
+            .as_deref()
+            .is_none_or(|d| d.trim().is_empty())
+        {
+            warn!(event_id = %prompt.event_id, sender = %prompt.sender, "rejected message without sender device_id");
+            return Some(InboundDecision::RejectedUnverifiedDevice);
+        }
+        if is_stale_or_future(
+            prompt.origin_server_ts_ms,
+            self.daemon_started_at_ms,
+            received_at_ms,
+            self.stale_request_ttl_ms,
+        ) {
+            warn!(
+                event_id = %prompt.event_id,
+                origin_ts = prompt.origin_server_ts_ms,
+                received_at_ms,
+                "rejected stale or clock-skewed inbound message"
+            );
+            return Some(InboundDecision::RejectedStale);
+        }
+        None
+    }
+
     async fn lock_for_room(&self, room_id: &str) -> Arc<Mutex<()>> {
         let mut map = self.room_locks.lock().await;
         map.retain(|_, lock| Arc::strong_count(lock) > 1);
@@ -109,47 +184,29 @@ impl InboundDispatcher {
     /// Evaluates security/freshness/idempotency gates and delivers valid prompts to the mapped
     /// local session while preserving local permission policies.
     pub async fn handle_inbound(&self, prompt: InboundPrompt, now_ms: u64) -> InboundDecision {
-        if self.own_user_id.as_deref() == Some(prompt.sender.as_str()) {
-            return InboundDecision::IgnoredSelf;
-        }
-        if prompt.event_id.trim().is_empty() {
-            return InboundDecision::IgnoredEmpty;
+        self.handle_inbound_with_clock(prompt, now_ms, || now_ms)
+            .await
+    }
+
+    /// Evaluates receipt-time gates (`received_at_ms`), acquires the per-room lock, verifies live
+    /// device trust, and re-checks TTL expiry against `current_time_ms()` right before recording
+    /// the event ID and delivering the prompt.
+    pub async fn handle_inbound_with_clock<F>(
+        &self,
+        prompt: InboundPrompt,
+        received_at_ms: u64,
+        current_time_ms: F,
+    ) -> InboundDecision
+    where
+        F: Fn() -> u64,
+    {
+        if let Some(decision) = self.pre_validate(&prompt, received_at_ms) {
+            return decision;
         }
         let body = prompt.body.trim();
-        if body.is_empty() {
-            return InboundDecision::IgnoredEmpty;
-        }
-        if !prompt.encrypted {
-            warn!(event_id = %prompt.event_id, room_id = %prompt.room_id, "rejected unencrypted inbound message");
-            return InboundDecision::RejectedUnencrypted;
-        }
-        if !self.allowed_users.contains(&prompt.sender) {
-            warn!(event_id = %prompt.event_id, sender = %prompt.sender, "rejected unauthorized sender");
-            return InboundDecision::RejectedUnauthorizedUser;
-        }
-        if !prompt.sender_verified {
-            warn!(event_id = %prompt.event_id, sender = %prompt.sender, "rejected message without verified crypto state");
-            return InboundDecision::RejectedUnverifiedDevice;
-        }
         let Some(device_id) = prompt.device_id.as_deref().filter(|d| !d.trim().is_empty()) else {
-            warn!(event_id = %prompt.event_id, sender = %prompt.sender, "rejected message without sender device_id");
             return InboundDecision::RejectedUnverifiedDevice;
         };
-
-        if is_stale_or_future(
-            prompt.origin_server_ts_ms,
-            self.daemon_started_at_ms,
-            now_ms,
-            self.stale_request_ttl_ms,
-        ) {
-            warn!(
-                event_id = %prompt.event_id,
-                origin_ts = prompt.origin_server_ts_ms,
-                now_ms,
-                "rejected stale or clock-skewed inbound message"
-            );
-            return InboundDecision::RejectedStale;
-        }
 
         let room_mutex = self.lock_for_room(&prompt.room_id).await;
         let _guard = room_mutex.lock().await;
@@ -182,6 +239,20 @@ impl InboundDispatcher {
                 warn!(event_id = %prompt.event_id, error = %err, "failed to verify sender device; rejecting fail-closed");
                 return InboundDecision::RejectedUnverifiedDevice;
             }
+        }
+
+        let delivery_now_ms = current_time_ms();
+        if prompt.origin_server_ts_ms < self.daemon_started_at_ms
+            || delivery_now_ms.saturating_sub(prompt.origin_server_ts_ms)
+                > self.stale_request_ttl_ms
+        {
+            warn!(
+                event_id = %prompt.event_id,
+                origin_ts = prompt.origin_server_ts_ms,
+                delivery_now_ms,
+                "rejected inbound message whose TTL expired while queued"
+            );
+            return InboundDecision::RejectedStale;
         }
 
         match self
@@ -291,25 +362,47 @@ impl InboundDispatcher {
     }
 }
 
-/// Strips the legacy Matrix rich-reply quote fallback (`> ...\n\n`) from a reply text body when
-/// `m.relates_to.m.in_reply_to` is present, leaving non-fallback text intact.
+/// Strips a recognizable Matrix legacy rich-reply quote fallback (`> <@user:server> ...\n\n` or
+/// `> * <@user:server> ...\n\n`) from a reply text body when `m.relates_to.m.in_reply_to` is
+/// present. Preserves authored blockquotes and quote-only replies unchanged when no legacy
+/// sender-attributed fallback header is present.
 pub fn strip_reply_fallback(body: &str) -> &str {
-    if !body.starts_with('>') {
+    let mut lines = body.split_inclusive('\n');
+    let Some(first_line) = lines.next() else {
+        return body;
+    };
+    let first_trimmed = first_line.trim_end_matches(['\r', '\n']);
+    if !has_legacy_reply_fallback_header(first_trimmed) {
         return body;
     }
-    let mut offset = 0;
-    for line in body.split_inclusive('\n') {
+
+    let mut offset = first_line.len();
+    for line in lines {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.starts_with('>') {
             offset += line.len();
         } else if trimmed.is_empty() {
             offset += line.len();
-            return &body[offset..];
+            let rest = &body[offset..];
+            return if rest.trim().is_empty() { body } else { rest };
         } else {
             return body;
         }
     }
-    ""
+    body
+}
+
+fn has_legacy_reply_fallback_header(line: &str) -> bool {
+    let rest = line
+        .strip_prefix("> <@")
+        .or_else(|| line.strip_prefix("> * <@"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some((mxid, _)) = rest.split_once('>') else {
+        return false;
+    };
+    !mxid.is_empty() && mxid.contains(':') && !mxid.chars().any(char::is_whitespace)
 }
 
 fn inbound_notice_txn_id(room_id: &str, event_id: &str) -> String {

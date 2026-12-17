@@ -377,6 +377,67 @@ async fn rejects_oversized_prompt_and_fails_closed_on_device_verification_error(
     );
 }
 
+#[tokio::test]
+async fn rechecks_ttl_at_delivery_time_after_queue_wait() {
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(JsonSessionStore::open(dir.path().join("state.json"), 64).expect("store"));
+    seed_session(store.as_ref(), "laptop", "sess-a", "!room-a:example.com");
+
+    let messenger = Arc::new(FakeMessenger::new(vec!["@wonjae:example.com".to_owned()]));
+    messenger.mark_device_verified("@wonjae:example.com", "PHONE_VERIFIED");
+
+    let adapter = Arc::new(RecordingAdapter::new([]));
+    let mut registry = AdapterRegistry::new();
+    registry.register(Arc::clone(&adapter) as _);
+
+    let mut config = Config::default_for_host();
+    config.machine_id = "laptop".to_owned();
+    config.stale_request_ttl_secs = 60;
+    config.matrix.user_id = Some("@dalkie:example.com".to_owned());
+    config.matrix.allowed_users = vec!["@wonjae:example.com".to_owned()];
+
+    let dispatcher = InboundDispatcher::new(
+        &config,
+        10_000,
+        Arc::clone(&store) as _,
+        Arc::clone(&messenger) as _,
+        Arc::new(registry),
+    );
+
+    // Reply was 1s old on receipt (11_000 vs 12_000), but waited 69s in queue -> 70s old at delivery (> 60s TTL).
+    let expired_in_queue = valid_prompt("!room-a:example.com", "$ev-q-stale", "too late", 11_000);
+    assert_eq!(
+        dispatcher.pre_validate(&expired_in_queue, 12_000),
+        None,
+        "fresh at receipt passes pre_validate"
+    );
+    assert_eq!(
+        dispatcher
+            .handle_inbound_with_clock(expired_in_queue, 12_000, || 81_000)
+            .await,
+        InboundDecision::RejectedStale
+    );
+    assert!(adapter.deliveries().is_empty());
+    assert!(
+        !store
+            .has_processed_event("$ev-q-stale")
+            .expect("check processed")
+    );
+
+    // Reply still within 60s TTL at delivery time (55s old) continues to dispatch normally.
+    let still_fresh = valid_prompt("!room-a:example.com", "$ev-q-fresh", "in time", 11_000);
+    assert_eq!(
+        dispatcher
+            .handle_inbound_with_clock(still_fresh, 12_000, || 66_000)
+            .await,
+        InboundDecision::Delivered {
+            agent: AgentKind::Codex,
+            session_id: "sess-a".to_owned(),
+        }
+    );
+    assert_eq!(adapter.deliveries().len(), 1);
+}
+
 #[test]
 fn strips_matrix_rich_reply_fallback_without_altering_plain_text() {
     assert_eq!(
@@ -384,13 +445,17 @@ fn strips_matrix_rich_reply_fallback_without_altering_plain_text() {
         "re-run tests"
     );
     assert_eq!(
-        strip_reply_fallback("> <@dalkie:example.com> line\r\n\r\nnext step"),
+        strip_reply_fallback("> * <@dalkie:example.com> finished\r\n\r\nnext step"),
         "next step"
     );
     assert_eq!(strip_reply_fallback("plain prompt"), "plain prompt");
     assert_eq!(
-        strip_reply_fallback("> quoted without blank separator\nstill body"),
-        "> quoted without blank separator\nstill body"
+        strip_reply_fallback("> keep this\n\nThen summarize it"),
+        "> keep this\n\nThen summarize it"
     );
-    assert_eq!(strip_reply_fallback("> only quote\n"), "");
+    assert_eq!(
+        strip_reply_fallback("> <@dalkie:example.com> no blank separator\nstill body"),
+        "> <@dalkie:example.com> no blank separator\nstill body"
+    );
+    assert_eq!(strip_reply_fallback("> only quote\n"), "> only quote\n");
 }
