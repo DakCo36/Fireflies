@@ -188,8 +188,8 @@ impl Config {
 
 /// Returns the default configuration file path (`$XDG_CONFIG_HOME/dalkie/config.toml`).
 pub fn default_config_path() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("dalkie").join("config.toml");
+    if let Some(xdg) = env_absolute_path("XDG_CONFIG_HOME") {
+        return xdg.join("dalkie").join("config.toml");
     }
     home_dir()
         .join(".config")
@@ -199,8 +199,8 @@ pub fn default_config_path() -> PathBuf {
 
 /// Returns the default Unix domain socket path for local IPC.
 pub fn default_socket_path() -> PathBuf {
-    if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(runtime).join("dalkie.sock");
+    if let Some(runtime) = env_absolute_path("XDG_RUNTIME_DIR") {
+        return runtime.join("dalkie.sock");
     }
     default_state_dir().join("dalkie.sock")
 }
@@ -211,10 +211,17 @@ pub fn default_store_path() -> PathBuf {
 }
 
 fn default_state_dir() -> PathBuf {
-    if let Some(xdg) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(xdg).join("dalkie");
+    if let Some(xdg) = env_absolute_path("XDG_STATE_HOME") {
+        return xdg.join("dalkie");
     }
     home_dir().join(".local").join("state").join("dalkie")
+}
+
+fn env_absolute_path(var: &str) -> Option<PathBuf> {
+    env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
 }
 
 fn home_dir() -> PathBuf {

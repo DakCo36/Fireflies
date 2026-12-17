@@ -4,19 +4,22 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::net::UnixStream;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STATUS_SESSIONS: usize = 128;
+const MAX_CONCURRENT_BLOCKING_IPC: usize = 16;
 
 use crate::codex_poc::{CodexHookEvent, parse_hook_payload};
 use crate::config::Config;
 use crate::domain::{
     AgentEvent, AgentEventKind, AgentKind, SessionKey, SessionRecord, SessionState,
 };
-use crate::ipc::{IpcError, IpcRequest, IpcResponse, LocalIpcServer, read_frame, write_frame};
+use crate::ipc::{
+    IpcError, IpcRequest, IpcResponse, LocalIpcServer, MAX_IPC_FRAME_BYTES, read_frame, write_frame,
+};
 use crate::store::{SessionStore, StoreError};
 
 /// Core request processor coordinating session registration and status queries.
@@ -57,12 +60,12 @@ impl DaemonCore {
                             .then_with(|| a.key.cmp(&b.key))
                     });
                     sessions.truncate(MAX_STATUS_SESSIONS);
-                    IpcResponse::Status {
-                        version: env!("CARGO_PKG_VERSION").to_owned(),
-                        machine_id: self.config.machine_id.clone(),
+                    fit_status_response(
+                        env!("CARGO_PKG_VERSION").to_owned(),
+                        self.config.machine_id.clone(),
                         session_count,
                         sessions,
-                    }
+                    )
                 }
                 Err(err) => IpcResponse::Error {
                     message: format!("failed to list sessions: {err}"),
@@ -131,10 +134,13 @@ impl DaemonCore {
         };
 
         self.store.update_session(&key, default, &mut |record| {
-            if !event.cwd.trim().is_empty() {
+            let previous_updated_at = record.updated_at_ms;
+            if !event.cwd.trim().is_empty()
+                && (record.cwd.trim().is_empty() || event.occurred_at_ms >= previous_updated_at)
+            {
                 record.cwd = event.cwd.clone();
             }
-            record.updated_at_ms = record.updated_at_ms.max(event.occurred_at_ms);
+            record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
 
             match event.kind {
                 AgentEventKind::SessionStart => {
@@ -165,40 +171,13 @@ impl DaemonCore {
                     }
                 }
                 AgentEventKind::TurnCompleted => {
-                    record.status = SessionState::Completed;
-                    if let Some(turn_id) = event
-                        .turn_id
-                        .clone()
-                        .or_else(|| record.active_turn_id.take())
-                    {
-                        record.last_completed_turn_id = Some(turn_id);
-                    }
-                    record.active_turn_id = None;
-                    record.progress_event_id = None;
+                    apply_terminal_transition(record, &event.turn_id, SessionState::Completed);
                 }
                 AgentEventKind::TurnFailed => {
-                    record.status = SessionState::Failed;
-                    if let Some(turn_id) = event
-                        .turn_id
-                        .clone()
-                        .or_else(|| record.active_turn_id.take())
-                    {
-                        record.last_completed_turn_id = Some(turn_id);
-                    }
-                    record.active_turn_id = None;
-                    record.progress_event_id = None;
+                    apply_terminal_transition(record, &event.turn_id, SessionState::Failed);
                 }
                 AgentEventKind::TurnInterrupted => {
-                    record.status = SessionState::Interrupted;
-                    if let Some(turn_id) = event
-                        .turn_id
-                        .clone()
-                        .or_else(|| record.active_turn_id.take())
-                    {
-                        record.last_completed_turn_id = Some(turn_id);
-                    }
-                    record.active_turn_id = None;
-                    record.progress_event_id = None;
+                    apply_terminal_transition(record, &event.turn_id, SessionState::Interrupted);
                 }
             }
         })?;
@@ -213,6 +192,7 @@ pub async fn run_daemon(
 ) -> Result<(), IpcError> {
     let server = LocalIpcServer::bind(core.config().socket_path.clone()).await?;
     let socket_path = server.socket_path().to_path_buf();
+    let blocking_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOCKING_IPC));
     info!(
         machine_id = %core.config().machine_id,
         socket = %socket_path.display(),
@@ -232,8 +212,9 @@ pub async fn run_daemon(
                     Ok(stream) => {
                         let core = Arc::clone(&core);
                         let socket_path = socket_path.clone();
+                        let permits = Arc::clone(&blocking_permits);
                         tokio::spawn(async move {
-                            handle_connection(stream, core, &socket_path).await;
+                            handle_connection(stream, core, &socket_path, permits).await;
                         });
                     }
                     Err(err) => {
@@ -251,6 +232,7 @@ async fn handle_connection(
     mut stream: UnixStream,
     core: Arc<DaemonCore>,
     socket_path: &std::path::Path,
+    blocking_permits: Arc<Semaphore>,
 ) {
     let read_result = timeout(
         IPC_CONNECTION_IO_TIMEOUT,
@@ -259,12 +241,35 @@ async fn handle_connection(
     .await;
 
     let response = match read_result {
+        Ok(Ok(IpcRequest::Ping)) => core.handle_request(IpcRequest::Ping),
         Ok(Ok(request)) => {
             debug!(?request, "handling local IPC request");
+            let permit =
+                match timeout(IPC_CONNECTION_IO_TIMEOUT, blocking_permits.acquire_owned()).await {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        return;
+                    }
+                    Err(_) => {
+                        warn!("timed out waiting for blocking IPC worker permit");
+                        let resp = IpcResponse::Error {
+                            message: "daemon busy handling concurrent IPC requests".to_owned(),
+                        };
+                        let _ = timeout(
+                            IPC_CONNECTION_IO_TIMEOUT,
+                            write_frame(&mut stream, &resp, socket_path),
+                        )
+                        .await;
+                        return;
+                    }
+                };
             let core_for_blocking = Arc::clone(&core);
-            match tokio::task::spawn_blocking(move || core_for_blocking.handle_request(request))
-                .await
-            {
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                core_for_blocking.handle_request(request)
+            })
+            .await;
+            match result {
                 Ok(resp) => resp,
                 Err(err) => {
                     warn!(error = %err, "blocking IPC handler task failed");
@@ -314,10 +319,108 @@ async fn handle_connection(
     }
 }
 
+fn apply_terminal_transition(
+    record: &mut SessionRecord,
+    event_turn_id: &Option<String>,
+    terminal_state: SessionState,
+) {
+    if let (Some(incoming), Some(active)) =
+        (event_turn_id.as_deref(), record.active_turn_id.as_deref())
+        && incoming != active
+    {
+        return;
+    }
+
+    record.status = terminal_state;
+    if let Some(turn_id) = event_turn_id
+        .clone()
+        .or_else(|| record.active_turn_id.take())
+    {
+        record.last_completed_turn_id = Some(turn_id);
+    }
+    record.active_turn_id = None;
+    record.progress_event_id = None;
+}
+
+fn fit_status_response(
+    version: String,
+    machine_id: String,
+    session_count: usize,
+    mut sessions: Vec<SessionRecord>,
+) -> IpcResponse {
+    loop {
+        let candidate = IpcResponse::Status {
+            version: version.clone(),
+            machine_id: machine_id.clone(),
+            session_count,
+            sessions: sessions.clone(),
+        };
+        let fits = serde_json::to_vec(&candidate)
+            .map(|bytes| bytes.len() < MAX_IPC_FRAME_BYTES)
+            .unwrap_or(false);
+        if fits || sessions.is_empty() {
+            return candidate;
+        }
+        let next_len = sessions.len() / 2;
+        sessions.truncate(next_len);
+    }
+}
+
 /// Returns the current wall-clock timestamp in Unix epoch milliseconds.
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::store::JsonSessionStore;
+
+    #[test]
+    fn preserves_active_turn_and_newer_cwd_against_delayed_events() {
+        let dir = tempdir().expect("tempdir");
+        let mut config = Config::default_for_host();
+        config.machine_id = "laptop".to_owned();
+        let store = Arc::new(
+            JsonSessionStore::open(dir.path().join("state.json"), 16).expect("open store"),
+        );
+        let core = DaemonCore::new(config, Arc::clone(&store) as _);
+
+        core.record_agent_event(AgentEvent {
+            agent: AgentKind::Codex,
+            session_id: "sess-1".to_owned(),
+            cwd: "/new".to_owned(),
+            kind: AgentEventKind::TurnStarted,
+            turn_id: Some("turn-B".to_owned()),
+            summary: None,
+            tool_name: None,
+            occurred_at_ms: 200,
+        })
+        .expect("start turn B");
+
+        core.record_agent_event(AgentEvent {
+            agent: AgentKind::Codex,
+            session_id: "sess-1".to_owned(),
+            cwd: "/old".to_owned(),
+            kind: AgentEventKind::TurnCompleted,
+            turn_id: Some("turn-A".to_owned()),
+            summary: Some("delayed".to_owned()),
+            tool_name: None,
+            occurred_at_ms: 100,
+        })
+        .expect("delayed turn A");
+
+        let rec = store
+            .get_session(&SessionKey::new("laptop", AgentKind::Codex, "sess-1"))
+            .expect("get")
+            .expect("exists");
+        assert_eq!(rec.status, SessionState::Running);
+        assert_eq!(rec.active_turn_id.as_deref(), Some("turn-B"));
+        assert_eq!(rec.cwd, "/new");
+    }
 }

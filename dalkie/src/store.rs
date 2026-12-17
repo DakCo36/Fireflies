@@ -1,7 +1,7 @@
 //! Persistent session mapping and event-idempotency store for the Dalkie daemon.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -41,6 +41,14 @@ pub enum StoreError {
     /// Validation failed for a store input.
     #[error("invalid store input: {0}")]
     InvalidInput(&'static str),
+
+    /// Another daemon process already holds an exclusive lock on this store file.
+    #[error("session store `{0}` is already locked by another process")]
+    AlreadyLocked(PathBuf),
+
+    /// Store reached maximum retained sessions and all retained sessions are currently active.
+    #[error("session store capacity ({0}) reached with all retained sessions active")]
+    CapacityExceeded(usize),
 
     /// Internal store lock was poisoned by a panic.
     #[error("session store mutex poisoned")]
@@ -115,17 +123,20 @@ impl Default for PersistedState {
     }
 }
 
-/// Single-writer JSON file implementation of [`SessionStore`] using atomic rename writes.
+/// Single-writer JSON file implementation of [`SessionStore`] using atomic rename writes
+/// and an exclusive advisory lockfile held for the lifetime of the store.
 pub struct JsonSessionStore {
     path: PathBuf,
     max_processed_events: usize,
+    _lock_file: File,
     state: Mutex<PersistedState>,
 }
 
 impl JsonSessionStore {
     /// Opens an existing JSON store file or initializes an empty in-memory store bound to `path`.
     ///
-    /// Fails fast if `path` exists with corrupted JSON or an unsupported schema version.
+    /// Acquires an exclusive process-level lock on a sibling `.lock` file for the lifetime of the
+    /// store and fails fast if another daemon already owns it or if `path` is corrupted.
     pub fn open(path: impl Into<PathBuf>, max_processed_events: usize) -> Result<Self, StoreError> {
         if max_processed_events == 0 {
             return Err(StoreError::InvalidInput(
@@ -133,6 +144,7 @@ impl JsonSessionStore {
             ));
         }
         let path = path.into();
+        let lock_file = acquire_store_lock(&path)?;
         let state = if path.exists() {
             let raw = fs::read_to_string(&path).map_err(|source| StoreError::Io {
                 path: path.clone(),
@@ -171,6 +183,7 @@ impl JsonSessionStore {
         Ok(Self {
             path,
             max_processed_events,
+            _lock_file: lock_file,
             state: Mutex::new(state),
         })
     }
@@ -290,8 +303,14 @@ impl SessionStore for JsonSessionStore {
         }
 
         let backup = guard.sessions.clone();
+        let is_new_session = !guard.sessions.contains_key(&storage_key);
+        if is_new_session
+            && guard.sessions.len() >= MAX_RETAINED_SESSIONS
+            && !evict_one_inactive_session(&mut guard.sessions, &storage_key)
+        {
+            return Err(StoreError::CapacityExceeded(MAX_RETAINED_SESSIONS));
+        }
         guard.sessions.insert(storage_key, candidate.clone());
-        prune_oldest_sessions(&mut guard.sessions, MAX_RETAINED_SESSIONS);
 
         if let Err(err) = self.persist(&guard) {
             guard.sessions = backup;
@@ -389,27 +408,81 @@ impl SessionStore for JsonSessionStore {
     }
 }
 
-fn prune_oldest_sessions(sessions: &mut BTreeMap<String, SessionRecord>, limit: usize) {
-    while sessions.len() > limit {
-        let oldest_key = sessions
-            .iter()
-            .min_by_key(|(k, record)| {
-                (
-                    matches!(
-                        record.status,
-                        SessionState::Running | SessionState::WaitingApproval
-                    ),
-                    record.updated_at_ms,
-                    k.as_str(),
+fn acquire_store_lock(store_path: &Path) -> Result<File, StoreError> {
+    let parent = store_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|source| StoreError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+
+    let mut lock_name = store_path
+        .file_name()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| std::ffi::OsString::from("state.json"));
+    lock_name.push(".lock");
+    let lock_path = parent.join(lock_name);
+
+    let file = open_lock_file(&lock_path).map_err(|source| StoreError::Io {
+        path: lock_path.clone(),
+        source,
+    })?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StoreError::AlreadyLocked(store_path.to_path_buf())),
+        Err(TryLockError::Error(source)) => Err(StoreError::Io {
+            path: lock_path,
+            source,
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn evict_one_inactive_session(
+    sessions: &mut BTreeMap<String, SessionRecord>,
+    protected_key: &str,
+) -> bool {
+    let victim = sessions
+        .iter()
+        .filter(|(k, record)| {
+            k.as_str() != protected_key
+                && !matches!(
+                    record.status,
+                    SessionState::Running | SessionState::WaitingApproval
                 )
-            })
-            .map(|(k, _)| k.clone());
-        match oldest_key {
-            Some(key) => {
-                sessions.remove(&key);
-            }
-            None => break,
-        }
+        })
+        .min_by_key(|(k, record)| (record.updated_at_ms, k.as_str()))
+        .map(|(k, _)| k.clone());
+
+    if let Some(key) = victim {
+        sessions.remove(&key);
+        true
+    } else {
+        false
     }
 }
 
@@ -570,5 +643,64 @@ mod tests {
         );
         assert_eq!(final_rec.status, SessionState::Completed);
         assert_eq!(final_rec.last_completed_turn_id.as_deref(), Some("turn-1"));
+    }
+
+    #[test]
+    fn rejects_second_open_while_store_lock_is_held() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let _first = JsonSessionStore::open(&path, 10).expect("first open");
+        assert!(matches!(
+            JsonSessionStore::open(&path, 10),
+            Err(StoreError::AlreadyLocked(_))
+        ));
+    }
+
+    #[test]
+    fn capacity_never_prunes_new_or_active_sessions() {
+        let dir = tempdir().expect("tempdir");
+        let store = JsonSessionStore::open(dir.path().join("state.json"), 10).expect("open store");
+        for idx in 0..MAX_RETAINED_SESSIONS {
+            let mut rec = sample_record("laptop", &format!("active-{idx}"), None);
+            rec.updated_at_ms = 200;
+            store.upsert_session(rec).expect("seed active");
+        }
+        let mut overflow = sample_record("laptop", "overflow-new", None);
+        overflow.status = SessionState::Idle;
+        overflow.updated_at_ms = 50;
+        assert!(matches!(
+            store.upsert_session(overflow),
+            Err(StoreError::CapacityExceeded(_))
+        ));
+
+        let mut make_idle = sample_record("laptop", "active-0", None);
+        make_idle.status = SessionState::Idle;
+        make_idle.updated_at_ms = 300;
+        store
+            .upsert_session(make_idle)
+            .expect("update existing at capacity");
+
+        let mut newer_accepted = sample_record("laptop", "accepted-low-ts", None);
+        newer_accepted.status = SessionState::Idle;
+        newer_accepted.updated_at_ms = 10;
+        store
+            .upsert_session(newer_accepted)
+            .expect("evicts inactive active-0 and keeps new session");
+        assert!(
+            store
+                .get_session(&SessionKey::new(
+                    "laptop",
+                    AgentKind::Codex,
+                    "accepted-low-ts"
+                ))
+                .expect("lookup new")
+                .is_some()
+        );
+        assert!(
+            store
+                .get_session(&SessionKey::new("laptop", AgentKind::Codex, "active-0"))
+                .expect("lookup evicted")
+                .is_none()
+        );
     }
 }
