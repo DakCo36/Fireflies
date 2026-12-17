@@ -470,6 +470,7 @@ fn evict_one_inactive_session(
         .iter()
         .filter(|(k, record)| {
             k.as_str() != protected_key
+                && record.room_id.is_none()
                 && !matches!(
                     record.status,
                     SessionState::Running | SessionState::WaitingApproval
@@ -673,6 +674,13 @@ mod tests {
             Err(StoreError::CapacityExceeded(_))
         ));
 
+        let mut room_bound_idle = sample_record("laptop", "active-1", Some("!room-keep:ex"));
+        room_bound_idle.status = SessionState::Idle;
+        room_bound_idle.updated_at_ms = 1;
+        store
+            .upsert_session(room_bound_idle)
+            .expect("update room-bound idle session at capacity");
+
         let mut make_idle = sample_record("laptop", "active-0", None);
         make_idle.status = SessionState::Idle;
         make_idle.updated_at_ms = 300;
@@ -685,7 +693,14 @@ mod tests {
         newer_accepted.updated_at_ms = 10;
         store
             .upsert_session(newer_accepted)
-            .expect("evicts inactive active-0 and keeps new session");
+            .expect("evicts unbound inactive active-0 and preserves room-bound active-1");
+        assert!(
+            store
+                .get_session(&SessionKey::new("laptop", AgentKind::Codex, "active-1"))
+                .expect("lookup room-bound")
+                .is_some(),
+            "room-bound idle session must never be evicted"
+        );
         assert!(
             store
                 .get_session(&SessionKey::new(

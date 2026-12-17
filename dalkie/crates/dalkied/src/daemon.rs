@@ -104,7 +104,7 @@ impl DaemonCore {
                     }
                     Err(StoreError::CapacityExceeded(_)) => {
                         warn!(session = %key.storage_key(), "skipped offline session reconciliation at store capacity");
-                        break;
+                        continue;
                     }
                     Err(err) => return Err(err),
                 }

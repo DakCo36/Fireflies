@@ -77,15 +77,30 @@ pub fn merge_dalkie_hooks(existing: Value, dalkie_binary: &str) -> Result<Value,
             CodexPocError::InvalidArgument("hooks.json event entry must be a JSON array")
         })?;
 
+        groups.retain_mut(|group| {
+            if is_unrestricted_matcher(group) {
+                return true;
+            }
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let before = handlers.len();
+            handlers.retain(|handler| {
+                handler.get("command").and_then(Value::as_str) != Some(command.as_str())
+            });
+            handlers.len() == before || !handlers.is_empty()
+        });
+
         let already_installed = groups.iter().any(|group| {
-            group
-                .get("hooks")
-                .and_then(Value::as_array)
-                .is_some_and(|handlers| {
-                    handlers.iter().any(|handler| {
-                        handler.get("command").and_then(Value::as_str) == Some(command.as_str())
+            is_unrestricted_matcher(group)
+                && group
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|handlers| {
+                        handlers.iter().any(|handler| {
+                            handler.get("command").and_then(Value::as_str) == Some(command.as_str())
+                        })
                     })
-                })
         });
 
         if !already_installed {
@@ -102,6 +117,17 @@ pub fn merge_dalkie_hooks(existing: Value, dalkie_binary: &str) -> Result<Value,
     }
 
     Ok(Value::Object(root))
+}
+
+fn is_unrestricted_matcher(group: &Value) -> bool {
+    match group.get("matcher") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed.is_empty() || trimmed == "*"
+        }
+        Some(_) => false,
+    }
 }
 
 /// Atomically installs or updates Dalkie hooks inside `<codex_home>/hooks.json`.

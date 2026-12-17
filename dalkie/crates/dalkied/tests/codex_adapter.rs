@@ -23,6 +23,8 @@ fn extracts_uuid_from_plain_and_compressed_rollout_paths() {
         "/tmp/sessions/2026/12/17/rollout-2026-12-17T10-00-00-019e3539-2575-76b3-9dc3-ca8c3be063a6.jsonl.zst",
     );
     let invalid = std::path::Path::new("/tmp/sessions/notes.txt");
+    let utf8_split_name = format!("rollout-é{}.jsonl", "a".repeat(35));
+    let utf8_split = std::path::Path::new(&utf8_split_name);
 
     assert_eq!(
         extract_session_id_from_rollout_path(plain).as_deref(),
@@ -33,6 +35,7 @@ fn extracts_uuid_from_plain_and_compressed_rollout_paths() {
         Some("019e3539-2575-76b3-9dc3-ca8c3be063a6")
     );
     assert_eq!(extract_session_id_from_rollout_path(invalid), None);
+    assert_eq!(extract_session_id_from_rollout_path(utf8_split), None);
 }
 
 #[test]
@@ -112,6 +115,15 @@ fn installs_hooks_preserving_existing_user_entries_idempotently() {
         codex_home.join("hooks.json"),
         serde_json::to_string_pretty(&json!({
             "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": "exec_command",
+                        "hooks": [
+                            { "type": "command", "command": "echo user-exec-hook" },
+                            { "type": "command", "command": "dalkie hook --agent codex" }
+                        ]
+                    }
+                ],
                 "Stop": [
                     {
                         "hooks": [
@@ -130,6 +142,22 @@ fn installs_hooks_preserving_existing_user_entries_idempotently() {
 
     let parsed: Value =
         serde_json::from_str(&fs::read_to_string(path).expect("read hooks")).expect("parse");
+    let pre_tool = parsed["hooks"]["PreToolUse"]
+        .as_array()
+        .expect("PreToolUse array");
+    assert_eq!(pre_tool.len(), 2);
+    assert_eq!(pre_tool[0]["matcher"].as_str(), Some("exec_command"));
+    assert_eq!(pre_tool[0]["hooks"].as_array().expect("hooks").len(), 1);
+    assert_eq!(
+        pre_tool[0]["hooks"][0]["command"].as_str(),
+        Some("echo user-exec-hook")
+    );
+    assert!(pre_tool[1].get("matcher").is_none());
+    assert_eq!(
+        pre_tool[1]["hooks"][0]["command"].as_str(),
+        Some("dalkie hook --agent codex")
+    );
+
     let stop_entries = parsed["hooks"]["Stop"].as_array().expect("Stop array");
     assert_eq!(stop_entries.len(), 2);
     assert_eq!(
@@ -155,7 +183,7 @@ async fn delivers_prompt_and_classifies_missing_rollout_via_mock_codex_binary() 
                echo \"Error: failed to queue session message: no rollout found for thread id missing-thread (code -32603)\" >&2\n\
                exit 1\n\
              fi\n\
-             printf '%s\\n' \"$@\" > \"{}\"\n\
+             printf '%s\\n' \"$CODEX_HOME\" \"$@\" > \"{}\"\n\
              exit 0\n",
             log_file.display()
         ),
@@ -163,7 +191,8 @@ async fn delivers_prompt_and_classifies_missing_rollout_via_mock_codex_binary() 
     .expect("write fake codex");
     fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).expect("chmod");
 
-    let adapter = CodexAdapter::new(fake_codex.to_str().expect("utf8"), dir.path())
+    let custom_home = dir.path().join("custom-codex-home");
+    let adapter = CodexAdapter::new(fake_codex.to_str().expect("utf8"), &custom_home)
         .with_delivery_timeout(Duration::from_secs(5));
 
     adapter
@@ -174,6 +203,7 @@ async fn delivers_prompt_and_classifies_missing_rollout_via_mock_codex_binary() 
     assert_eq!(
         recorded.lines().collect::<Vec<_>>(),
         vec![
+            custom_home.to_str().expect("utf8"),
             "queue",
             "--thread",
             "thread-a",

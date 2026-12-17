@@ -127,6 +127,7 @@ impl AgentAdapter for CodexAdapter {
 
             let mut command = Command::new(&request.binary);
             command.args(request.args());
+            command.env("CODEX_HOME", &self.codex_home);
             command.kill_on_drop(true);
 
             let output = timeout(self.delivery_timeout, command.output())
@@ -181,28 +182,28 @@ impl AgentAdapter for CodexAdapter {
             }
         })?;
 
-        let mut discovered = Vec::new();
+        let mut candidates = Vec::new();
         for path in rollout_files {
             let Some(session_id) = extract_session_id_from_rollout_path(&path) else {
                 continue;
             };
             let updated_at_ms = file_mtime_ms(&path).unwrap_or(0);
-            let cwd = extract_cwd_from_plain_rollout(&path).unwrap_or_default();
-            discovered.push(DiscoveredSession {
-                agent: AgentKind::Codex,
-                session_id,
-                cwd,
-                status: SessionState::Idle,
-                updated_at_ms,
-            });
+            candidates.push((path, session_id, updated_at_ms));
         }
 
-        discovered.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.session_id.cmp(&b.session_id))
-        });
-        discovered.truncate(self.max_discovered_sessions);
+        candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        candidates.truncate(self.max_discovered_sessions);
+
+        let discovered = candidates
+            .into_iter()
+            .map(|(path, session_id, updated_at_ms)| DiscoveredSession {
+                agent: AgentKind::Codex,
+                session_id,
+                cwd: extract_cwd_from_plain_rollout(&path).unwrap_or_default(),
+                status: SessionState::Idle,
+                updated_at_ms,
+            })
+            .collect();
         Ok(discovered)
     }
 }
@@ -218,7 +219,7 @@ pub fn extract_session_id_from_rollout_path(path: &Path) -> Option<String> {
     if rest.len() < 36 {
         return None;
     }
-    let candidate = &rest[rest.len() - 36..];
+    let candidate = rest.get(rest.len() - 36..)?;
     if is_uuid_like(candidate) {
         Some(candidate.to_owned())
     } else {
