@@ -136,10 +136,21 @@ impl DaemonCore {
         self.store.update_session(&key, default, &mut |record| {
             let previous_updated_at = record.updated_at_ms;
             let is_fresh = event.occurred_at_ms >= previous_updated_at;
-            if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
-                record.cwd = event.cwd.clone();
+            let ignored_terminal = matches!(
+                event.kind,
+                AgentEventKind::TurnCompleted
+                    | AgentEventKind::TurnFailed
+                    | AgentEventKind::TurnInterrupted
+            ) && matches!(
+                (event.turn_id.as_deref(), record.active_turn_id.as_deref()),
+                (Some(incoming), Some(active)) if incoming != active
+            );
+            if !ignored_terminal {
+                if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
+                    record.cwd = event.cwd.clone();
+                }
+                record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
             }
-            record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
 
             match event.kind {
                 AgentEventKind::SessionStart => {
@@ -433,7 +444,7 @@ mod tests {
             turn_id: Some("turn-A".to_owned()),
             summary: Some("delayed".to_owned()),
             tool_name: None,
-            occurred_at_ms: 100,
+            occurred_at_ms: 400,
         })
         .expect("delayed turn A");
 
@@ -444,6 +455,7 @@ mod tests {
         assert_eq!(rec.status, SessionState::Running);
         assert_eq!(rec.active_turn_id.as_deref(), Some("turn-B"));
         assert_eq!(rec.cwd, "/new");
+        assert_eq!(rec.updated_at_ms, 200);
 
         core.record_agent_event(AgentEvent {
             agent: AgentKind::Codex,
