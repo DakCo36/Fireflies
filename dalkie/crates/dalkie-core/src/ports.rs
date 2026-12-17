@@ -5,7 +5,22 @@ use std::pin::Pin;
 
 use thiserror::Error;
 
-use crate::domain::{AgentEvent, AgentKind, SessionKey};
+use crate::domain::{AgentEvent, AgentKind, SessionKey, SessionState};
+
+/// Snapshot of a local coding-agent session discovered during startup/reconnect reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredSession {
+    /// Coding agent that owns the session.
+    pub agent: AgentKind,
+    /// Agent-assigned session identifier.
+    pub session_id: String,
+    /// Working directory if recovered from session metadata.
+    pub cwd: String,
+    /// Best-effort status inferred from local session metadata.
+    pub status: SessionState,
+    /// Last modification timestamp in Unix epoch milliseconds.
+    pub updated_at_ms: u64,
+}
 
 /// Convenience boxed future alias for object-safe async traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -47,6 +62,11 @@ pub trait AgentAdapter: Send + Sync {
         session_id: &'a str,
         prompt: &'a str,
     ) -> BoxFuture<'a, Result<(), AdapterError>>;
+
+    /// Queries local agent metadata for sessions started or updated while the daemon was offline.
+    fn discover_sessions(&self) -> Result<Vec<DiscoveredSession>, AdapterError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Errors returned by [`Messenger`] implementations.

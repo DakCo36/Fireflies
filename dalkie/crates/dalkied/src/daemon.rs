@@ -1,37 +1,51 @@
-//! Local Dalkie daemon core and Unix socket request dispatcher.
+//! Resident `dalkied` daemon core and Unix domain socket request dispatcher.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dalkie_core::config::Config;
+use dalkie_core::domain::{
+    AgentEvent, AgentEventKind, AgentKind, SessionKey, SessionRecord, SessionState,
+};
+use dalkie_core::ipc::{
+    IpcError, IpcRequest, IpcResponse, LocalIpcServer, MAX_IPC_FRAME_BYTES, read_frame, write_frame,
+};
 use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+use crate::adapters::AdapterRegistry;
+use crate::store::{SessionStore, StoreError};
+
 const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STATUS_SESSIONS: usize = 128;
 const MAX_CONCURRENT_BLOCKING_IPC: usize = 16;
 
-use crate::codex_poc::{CodexHookEvent, parse_hook_payload};
-use crate::config::Config;
-use crate::domain::{
-    AgentEvent, AgentEventKind, AgentKind, SessionKey, SessionRecord, SessionState,
-};
-use crate::ipc::{
-    IpcError, IpcRequest, IpcResponse, LocalIpcServer, MAX_IPC_FRAME_BYTES, read_frame, write_frame,
-};
-use crate::store::{SessionStore, StoreError};
-
-/// Core request processor coordinating session registration and status queries.
+/// Core request processor coordinating session registration, adapter dispatch, and status queries.
 pub struct DaemonCore {
     config: Config,
     store: Arc<dyn SessionStore>,
+    adapters: Arc<AdapterRegistry>,
 }
 
 impl DaemonCore {
-    /// Creates a new daemon core backed by `config` and `store`.
+    /// Creates a new daemon core with default built-in agent adapters.
     pub fn new(config: Config, store: Arc<dyn SessionStore>) -> Self {
-        Self { config, store }
+        Self::with_adapters(config, store, Arc::new(AdapterRegistry::with_defaults()))
+    }
+
+    /// Creates a new daemon core with an explicit [`AdapterRegistry`].
+    pub fn with_adapters(
+        config: Config,
+        store: Arc<dyn SessionStore>,
+        adapters: Arc<AdapterRegistry>,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            adapters,
+        }
     }
 
     /// Returns a reference to the active daemon configuration.
@@ -42,6 +56,62 @@ impl DaemonCore {
     /// Returns a shared handle to the underlying session store.
     pub fn store(&self) -> Arc<dyn SessionStore> {
         Arc::clone(&self.store)
+    }
+
+    /// Returns a shared handle to the registered agent adapters.
+    pub fn adapters(&self) -> Arc<AdapterRegistry> {
+        Arc::clone(&self.adapters)
+    }
+
+    /// Queries all registered adapters for sessions created or updated while the daemon was offline
+    /// and reconciles them atomically into the local [`SessionStore`] without clobbering existing
+    /// Room mappings or newer session state.
+    pub fn reconcile_missed_sessions(&self) -> Result<usize, StoreError> {
+        let observed_at_ms = now_unix_ms();
+        let mut reconciled = 0usize;
+        for adapter in self.adapters.iter() {
+            let discovered = match adapter.discover_sessions() {
+                Ok(items) => items,
+                Err(err) => {
+                    warn!(agent = %adapter.agent(), error = %err, "missed-session discovery failed");
+                    continue;
+                }
+            };
+
+            for item in discovered {
+                let key = SessionKey::new(&self.config.machine_id, item.agent, item.session_id);
+                let item_updated_at = item.updated_at_ms.min(observed_at_ms);
+                let default = SessionRecord {
+                    key: key.clone(),
+                    cwd: item.cwd.clone(),
+                    room_id: None,
+                    status: item.status,
+                    active_turn_id: None,
+                    progress_event_id: None,
+                    last_completed_turn_id: None,
+                    updated_at_ms: item_updated_at,
+                };
+                let item_cwd = item.cwd;
+                match self.store.update_session(&key, default, &mut |record| {
+                    if record.cwd.trim().is_empty() && !item_cwd.trim().is_empty() {
+                        record.cwd = item_cwd.clone();
+                    }
+                    if item_updated_at > record.updated_at_ms {
+                        record.updated_at_ms = item_updated_at;
+                    }
+                }) {
+                    Ok(_) => {
+                        reconciled += 1;
+                    }
+                    Err(StoreError::CapacityExceeded(_)) => {
+                        warn!(session = %key.storage_key(), "skipped offline session reconciliation at store capacity");
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(reconciled)
     }
 
     /// Processes a single local IPC request and produces an [`IpcResponse`].
@@ -82,32 +152,13 @@ impl DaemonCore {
     }
 
     fn parse_raw_hook(&self, agent: AgentKind, raw_payload: &str) -> Result<AgentEvent, String> {
-        match agent {
-            AgentKind::Codex => {
-                let parsed = parse_hook_payload(raw_payload).map_err(|err| err.to_string())?;
-                let kind = match parsed.hook_event_name {
-                    CodexHookEvent::SessionStart => AgentEventKind::SessionStart,
-                    CodexHookEvent::SessionEnd => AgentEventKind::SessionEnd,
-                    CodexHookEvent::UserPromptSubmit => AgentEventKind::TurnStarted,
-                    CodexHookEvent::PreToolUse => AgentEventKind::ToolStarted,
-                    CodexHookEvent::PostToolUse => AgentEventKind::ToolFinished,
-                    CodexHookEvent::PermissionRequest => AgentEventKind::ApprovalRequested,
-                    CodexHookEvent::Stop => AgentEventKind::TurnCompleted,
-                    CodexHookEvent::Interrupt => AgentEventKind::TurnInterrupted,
-                };
-                Ok(AgentEvent {
-                    agent: AgentKind::Codex,
-                    session_id: parsed.session_id,
-                    cwd: parsed.cwd,
-                    kind,
-                    turn_id: parsed.turn_id,
-                    summary: parsed.last_assistant_message,
-                    tool_name: parsed.tool_name,
-                    occurred_at_ms: now_unix_ms(),
-                })
-            }
-            other => Err(format!("hook parsing for `{other}` is not implemented yet")),
-        }
+        let adapter = self
+            .adapters
+            .get(agent)
+            .ok_or_else(|| format!("no adapter registered for `{agent}`"))?;
+        adapter
+            .parse_hook(raw_payload, now_unix_ms())
+            .map_err(|err| err.to_string())
     }
 
     fn apply_event(&self, event: AgentEvent) -> IpcResponse {
@@ -225,17 +276,35 @@ pub async fn run_daemon(
     let server = LocalIpcServer::bind(core.config().socket_path.clone()).await?;
     let socket_path = server.socket_path().to_path_buf();
     let blocking_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_BLOCKING_IPC));
+
+    let reconcile_core = Arc::clone(&core);
+    match tokio::task::spawn_blocking(move || reconcile_core.reconcile_missed_sessions()).await {
+        Ok(Ok(count)) if count > 0 => {
+            info!(
+                reconciled = count,
+                "reconciled offline agent sessions on startup"
+            );
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            warn!(error = %err, "failed to persist reconciled offline sessions on startup");
+        }
+        Err(err) => {
+            warn!(error = %err, "startup session reconciliation task failed");
+        }
+    }
+
     info!(
         machine_id = %core.config().machine_id,
         socket = %socket_path.display(),
-        "dalkie daemon listening"
+        "dalkied listening"
     );
 
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    info!("dalkie daemon shutting down");
+                    info!("dalkied shutting down");
                     break;
                 }
             }
@@ -279,9 +348,7 @@ async fn handle_connection(
             let permit =
                 match timeout(IPC_CONNECTION_IO_TIMEOUT, blocking_permits.acquire_owned()).await {
                     Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => {
-                        return;
-                    }
+                    Ok(Err(_)) => return,
                     Err(_) => {
                         warn!("timed out waiting for blocking IPC worker permit");
                         let resp = IpcResponse::Error {
@@ -422,7 +489,11 @@ mod tests {
         let store = Arc::new(
             JsonSessionStore::open(dir.path().join("state.json"), 16).expect("open store"),
         );
-        let core = DaemonCore::new(config, Arc::clone(&store) as _);
+        let core = DaemonCore::with_adapters(
+            config,
+            Arc::clone(&store) as _,
+            Arc::new(AdapterRegistry::new()),
+        );
 
         core.record_agent_event(AgentEvent {
             agent: AgentKind::Codex,

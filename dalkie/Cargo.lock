@@ -130,12 +130,35 @@ name = "dalkie"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "dalkie-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "dalkie-core"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "toml",
+]
+
+[[package]]
+name = "dalkied"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "dalkie-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

@@ -1,0 +1,17 @@
+[package]
+name = "dalkie-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared domain models, configuration, IPC codec, and traits for Dalkie"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.54.2", features = ["io-util", "net", "time"] }
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
