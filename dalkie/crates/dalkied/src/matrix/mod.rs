@@ -3,6 +3,7 @@
 
 pub mod fake;
 
+use std::collections::HashMap;
 use std::env;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -13,9 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dalkie_core::config::Config;
-use dalkie_core::domain::{SessionKey, SessionRecord, SessionState};
+use dalkie_core::domain::{InboundPrompt, SessionKey, SessionRecord, SessionState};
 use dalkie_core::ports::{BoxFuture, Messenger, MessengerError};
 use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::config::SyncSettings;
+use matrix_sdk::deserialized_responses::{EncryptionInfo, VerificationState};
+use matrix_sdk::event_handler::EventHandlerHandle;
+use matrix_sdk::room::Room;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     CreationContent, Request as CreateRoomRequest, RoomPreset,
 };
@@ -24,18 +29,26 @@ use matrix_sdk::ruma::api::client::typing::create_typing_event::v3::{
 };
 use matrix_sdk::ruma::events::InitialStateEvent;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
-use matrix_sdk::ruma::events::room::message::{ReplacementMetadata, RoomMessageEventContent};
+use matrix_sdk::ruma::events::room::message::{
+    MessageType, OriginalSyncRoomMessageEvent, Relation, ReplacementMetadata,
+    RoomMessageEventContent,
+};
 use matrix_sdk::ruma::events::space::child::SpaceChildEventContent;
 use matrix_sdk::ruma::room::RoomType;
 use matrix_sdk::ruma::{
     DeviceId, EventId, OwnedDeviceId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
 };
 use matrix_sdk::store::RoomLoadSettings;
-use matrix_sdk::{Client, SessionMeta, SessionTokens};
+use matrix_sdk::{Client, RoomState, SessionMeta, SessionTokens};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::time::sleep;
+use tracing::{info, warn};
 
+use crate::daemon::now_unix_ms;
+use crate::inbound::{InboundDispatcher, strip_reply_fallback};
+use crate::notifications::NotificationCoordinator;
 use crate::store::{SessionStore, StoreError};
 
 const ENV_MATRIX_PASSWORD: &str = "DALKIE_MATRIX_PASSWORD";
@@ -45,6 +58,12 @@ const ENV_MATRIX_STORE_PASSPHRASE: &str = "DALKIE_MATRIX_STORE_PASSPHRASE";
 const SESSION_FILE_NAME: &str = "session.json";
 const SHORT_SESSION_PREFIX_LEN: usize = 8;
 const MATRIX_TYPING_TIMEOUT: Duration = Duration::from_secs(15);
+const INITIAL_SYNC_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_SYNC_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_INBOUND_PROMPTS: usize = 32;
+const PER_ROOM_INBOUND_QUEUE_CAPACITY: usize = 64;
+
+type RoomQueueMap = Arc<Mutex<HashMap<String, mpsc::Sender<(InboundPrompt, u64)>>>>;
 
 static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -624,6 +643,11 @@ impl MatrixMessenger {
         self.client.clone()
     }
 
+    /// Returns the authenticated Matrix user ID of this daemon's client, if logged in.
+    pub fn own_user_id(&self) -> Option<String> {
+        self.client.user_id().map(ToString::to_string)
+    }
+
     /// Checks whether a sender's specific Matrix device is verified in the local E2EE crypto store.
     pub async fn verify_device(
         &self,
@@ -638,6 +662,331 @@ impl MatrixMessenger {
             .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
         Ok(device.is_some_and(|dev| dev.is_verified()))
     }
+
+    /// Runs an initial sync to advance past pre-startup history, registers a non-blocking E2EE
+    /// Room reply handler (preserving strict per-room FIFO ordering), and continuously syncs with
+    /// capped exponential backoff on transient errors until `shutdown` signals `true`.
+    pub async fn run_inbound_sync(
+        &self,
+        dispatcher: Arc<InboundDispatcher>,
+        notifier: Option<Arc<NotificationCoordinator>>,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<(), MatrixError> {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+
+        let mut next_batch = {
+            let mut backoff = INITIAL_SYNC_BACKOFF;
+            loop {
+                let sync_once: BoxFuture<'_, _> =
+                    Box::pin(self.client.sync_once(SyncSettings::default()));
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            info!("stopping Matrix inbound sync before initial sync completed");
+                        }
+                        return Ok(());
+                    }
+                    res = sync_once => match res {
+                        Ok(initial) => break initial.next_batch,
+                        Err(err) => {
+                            warn!(
+                                error = %err,
+                                backoff_secs = backoff.as_secs(),
+                                "initial Matrix sync failed; retrying with backoff"
+                            );
+                            if sleep_until_shutdown(backoff, &mut shutdown).await {
+                                return Ok(());
+                            }
+                            backoff = (backoff * 2).min(MAX_SYNC_BACKOFF);
+                        }
+                    }
+                }
+            }
+        };
+
+        let own_user_id = self.client.user_id().map(ToOwned::to_owned);
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_PROMPTS));
+        let room_queues: RoomQueueMap = Arc::new(Mutex::new(HashMap::new()));
+        let handler_shutdown = shutdown.clone();
+
+        let handle = self.client.add_event_handler(
+            move |ev: OriginalSyncRoomMessageEvent,
+                  room: Room,
+                  encryption_info: Option<EncryptionInfo>| {
+                let dispatcher = Arc::clone(&dispatcher);
+                let own_user_id = own_user_id.clone();
+                let permits = Arc::clone(&permits);
+                let room_queues = Arc::clone(&room_queues);
+                let handler_shutdown = handler_shutdown.clone();
+                async move {
+                    if *handler_shutdown.borrow() {
+                        return;
+                    }
+                    if room.state() != RoomState::Joined {
+                        return;
+                    }
+                    if own_user_id.as_deref() == Some(ev.sender.as_ref()) {
+                        return;
+                    }
+                    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
+                        return;
+                    }
+                    let MessageType::Text(text) = ev.content.msgtype else {
+                        return;
+                    };
+                    let body = if matches!(ev.content.relates_to, Some(Relation::Reply { .. })) {
+                        strip_reply_fallback(&text.body).to_owned()
+                    } else {
+                        text.body
+                    };
+                    let (encrypted, sender_verified, device_id) = match encryption_info {
+                        Some(info) => {
+                            let verified = info.verification_state == VerificationState::Verified
+                                && info.sender == ev.sender;
+                            (
+                                true,
+                                verified,
+                                info.sender_device.map(|dev| dev.to_string()),
+                            )
+                        }
+                        None => (false, false, None),
+                    };
+
+                    let room_id = room.room_id().to_string();
+                    let prompt = InboundPrompt {
+                        room_id: room_id.clone(),
+                        event_id: ev.event_id.to_string(),
+                        sender: ev.sender.to_string(),
+                        device_id,
+                        body,
+                        origin_server_ts_ms: u64::from(ev.origin_server_ts.get()),
+                        encrypted,
+                        sender_verified,
+                    };
+                    let received_at_ms = now_unix_ms();
+
+                    enqueue_room_prompt(
+                        &room_queues,
+                        room_id,
+                        prompt,
+                        received_at_ms,
+                        dispatcher,
+                        permits,
+                        handler_shutdown,
+                    )
+                    .await;
+                }
+            },
+        );
+        let _handler_guard = EventHandlerGuard::new(self.client.clone(), handle);
+
+        info!("starting Matrix E2EE inbound sync loop");
+        let mut backoff = INITIAL_SYNC_BACKOFF;
+        let mut was_disconnected = false;
+
+        loop {
+            if *shutdown.borrow() {
+                info!("stopping Matrix inbound sync loop");
+                return Ok(());
+            }
+
+            let sync_settings = SyncSettings::default().token(next_batch.clone());
+            let sync_step: BoxFuture<'_, _> = Box::pin(self.client.sync_once(sync_settings));
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        info!("stopping Matrix inbound sync loop");
+                        return Ok(());
+                    }
+                }
+                res = sync_step => match res {
+                    Ok(response) => {
+                        next_batch = response.next_batch;
+                        backoff = INITIAL_SYNC_BACKOFF;
+                        if was_disconnected {
+                            was_disconnected = false;
+                            if let Some(ref coord) = notifier {
+                                let coord = Arc::clone(coord);
+                                tokio::spawn(async move {
+                                    if let Err(err) = coord.sync_reconnected_sessions(now_unix_ms()).await {
+                                        warn!(error = %err, "post-reconnect Matrix notification sync failed");
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        was_disconnected = true;
+                        warn!(
+                            error = %err,
+                            backoff_secs = backoff.as_secs(),
+                            "Matrix sync iteration failed; retrying with backoff"
+                        );
+                        if sleep_until_shutdown(backoff, &mut shutdown).await {
+                            info!("stopping Matrix inbound sync loop during reconnect backoff");
+                            return Ok(());
+                        }
+                        backoff = (backoff * 2).min(MAX_SYNC_BACKOFF);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct EventHandlerGuard {
+    client: Client,
+    handle: Option<EventHandlerHandle>,
+}
+
+impl EventHandlerGuard {
+    fn new(client: Client, handle: EventHandlerHandle) -> Self {
+        Self {
+            client,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for EventHandlerGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.client.remove_event_handler(handle);
+        }
+    }
+}
+
+async fn sleep_until_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+        _ = sleep(duration) => *shutdown.borrow(),
+    }
+}
+
+async fn enqueue_room_prompt(
+    room_queues: &RoomQueueMap,
+    room_id: String,
+    prompt: InboundPrompt,
+    received_at_ms: u64,
+    dispatcher: Arc<InboundDispatcher>,
+    permits: Arc<Semaphore>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let mut map = room_queues.lock().await;
+    if let Some(existing) = map.get(&room_id) {
+        match existing.try_send((prompt, received_at_ms)) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full((dropped, _))) => {
+                warn!(
+                    room_id,
+                    event_id = %dropped.event_id,
+                    "per-room inbound prompt queue full; dropping prompt"
+                );
+                return;
+            }
+            Err(mpsc::error::TrySendError::Closed((returned_prompt, ts))) => {
+                spawn_room_worker(
+                    &mut map,
+                    room_queues,
+                    room_id,
+                    returned_prompt,
+                    ts,
+                    dispatcher,
+                    permits,
+                    shutdown,
+                );
+                return;
+            }
+        }
+    }
+    spawn_room_worker(
+        &mut map,
+        room_queues,
+        room_id,
+        prompt,
+        received_at_ms,
+        dispatcher,
+        permits,
+        shutdown,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_room_worker(
+    map: &mut HashMap<String, mpsc::Sender<(InboundPrompt, u64)>>,
+    room_queues: &RoomQueueMap,
+    room_id: String,
+    initial_prompt: InboundPrompt,
+    initial_ts: u64,
+    dispatcher: Arc<InboundDispatcher>,
+    permits: Arc<Semaphore>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let (tx, mut rx) = mpsc::channel(PER_ROOM_INBOUND_QUEUE_CAPACITY);
+    let _ = tx.try_send((initial_prompt, initial_ts));
+    let worker_tx = tx.clone();
+    map.insert(room_id.clone(), tx);
+
+    let queues_ref = Arc::clone(room_queues);
+    tokio::spawn(async move {
+        loop {
+            let next = {
+                if *shutdown.borrow() {
+                    break;
+                }
+                match rx.try_recv() {
+                    Ok(item) => item,
+                    Err(_) => {
+                        let mut guard = queues_ref.lock().await;
+                        match rx.try_recv() {
+                            Ok(item) => item,
+                            Err(_) => {
+                                if guard
+                                    .get(&room_id)
+                                    .is_some_and(|cur| cur.same_channel(&worker_tx))
+                                {
+                                    guard.remove(&room_id);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+            let permit = loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break None;
+                        }
+                    }
+                    acquired = permits.acquire() => match acquired {
+                        Ok(permit) => break Some(permit),
+                        Err(_) => break None,
+                    }
+                }
+            };
+            let Some(permit) = permit else {
+                break;
+            };
+            if *shutdown.borrow() {
+                drop(permit);
+                break;
+            }
+            let (prompt, received_at_ms) = next;
+            let _ = dispatcher.handle_inbound(prompt, received_at_ms).await;
+            drop(permit);
+        }
+        let mut guard = queues_ref.lock().await;
+        if guard
+            .get(&room_id)
+            .is_some_and(|cur| cur.same_channel(&worker_tx))
+        {
+            guard.remove(&room_id);
+        }
+    });
 }
 
 fn parse_user_ids(raw: &[String]) -> Result<Vec<OwnedUserId>, MatrixError> {
@@ -839,6 +1188,19 @@ impl Messenger for MatrixMessenger {
                 .await
                 .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
             Ok(())
+        })
+    }
+
+    fn is_device_verified<'a>(
+        &'a self,
+        user_id: &'a str,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, MessengerError>> {
+        Box::pin(async move {
+            let parsed_user = UserId::parse(user_id)
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            let parsed_device: OwnedDeviceId = device_id.into();
+            self.verify_device(&parsed_user, &parsed_device).await
         })
     }
 }

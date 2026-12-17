@@ -362,4 +362,23 @@ impl Messenger for FakeMessenger {
             Ok(())
         })
     }
+
+    fn is_device_verified<'a>(
+        &'a self,
+        user_id: &'a str,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, MessengerError>> {
+        Box::pin(async move {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| MessengerError::OperationFailed("fake state lock poisoned".into()))?;
+            if guard.disconnected {
+                return Err(MessengerError::Disconnected("simulated offline".into()));
+            }
+            Ok(guard
+                .verified_devices
+                .contains(&(user_id.to_owned(), device_id.to_owned())))
+        })
+    }
 }

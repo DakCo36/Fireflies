@@ -148,4 +148,11 @@ pub trait Messenger: Send + Sync {
         target_event_id: &'a str,
         new_body: &'a str,
     ) -> BoxFuture<'a, Result<(), MessengerError>>;
+
+    /// Checks whether `(user_id, device_id)` is verified in the local E2EE trust store.
+    fn is_device_verified<'a>(
+        &'a self,
+        user_id: &'a str,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<bool, MessengerError>>;
 }
