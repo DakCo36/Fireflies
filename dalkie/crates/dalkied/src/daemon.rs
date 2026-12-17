@@ -67,6 +67,7 @@ impl DaemonCore {
     /// and reconciles them atomically into the local [`SessionStore`] without clobbering existing
     /// Room mappings or newer session state.
     pub fn reconcile_missed_sessions(&self) -> Result<usize, StoreError> {
+        let observed_at_ms = now_unix_ms();
         let mut reconciled = 0usize;
         for adapter in self.adapters.iter() {
             let discovered = match adapter.discover_sessions() {
@@ -79,6 +80,7 @@ impl DaemonCore {
 
             for item in discovered {
                 let key = SessionKey::new(&self.config.machine_id, item.agent, item.session_id);
+                let item_updated_at = item.updated_at_ms.min(observed_at_ms);
                 let default = SessionRecord {
                     key: key.clone(),
                     cwd: item.cwd.clone(),
@@ -87,10 +89,9 @@ impl DaemonCore {
                     active_turn_id: None,
                     progress_event_id: None,
                     last_completed_turn_id: None,
-                    updated_at_ms: item.updated_at_ms,
+                    updated_at_ms: item_updated_at,
                 };
                 let item_cwd = item.cwd;
-                let item_updated_at = item.updated_at_ms;
                 match self.store.update_session(&key, default, &mut |record| {
                     if record.cwd.trim().is_empty() && !item_cwd.trim().is_empty() {
                         record.cwd = item_cwd.clone();
