@@ -338,13 +338,13 @@ async fn rejects_oversized_prompt_and_fails_closed_on_device_verification_error(
         InboundDecision::IgnoredSelf
     );
 
-    // Device verification error fails closed without consuming the event ID.
+    // Device verification error fails closed as a distinct transient error without consuming the event ID.
     messenger.set_disconnected(true);
     let err_prompt = valid_prompt("!room-a:example.com", "$ev-retryable", "retry me", 11_000);
-    assert_eq!(
+    assert!(matches!(
         dispatcher.handle_inbound(err_prompt.clone(), 12_000).await,
-        InboundDecision::RejectedUnverifiedDevice
-    );
+        InboundDecision::TransientVerificationError { .. }
+    ));
     assert!(
         !store
             .has_processed_event("$ev-retryable")
@@ -456,6 +456,10 @@ fn strips_matrix_rich_reply_fallback_without_altering_plain_text() {
     assert_eq!(
         strip_reply_fallback("> <@dalkie:example.com> no blank separator\nstill body"),
         "> <@dalkie:example.com> no blank separator\nstill body"
+    );
+    assert_eq!(
+        strip_reply_fallback("> <@dalkie:example.com> Run the checks\n\n "),
+        " "
     );
     assert_eq!(strip_reply_fallback("> only quote\n"), "> only quote\n");
 }

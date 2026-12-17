@@ -33,8 +33,11 @@ pub enum InboundDecision {
     RejectedUnencrypted,
     /// Rejected because the sender is not in `matrix.allowed_users`.
     RejectedUnauthorizedUser,
-    /// Rejected because the sender's device is missing or not verified.
+    /// Rejected because the sender's device is missing or definitively not verified.
     RejectedUnverifiedDevice,
+    /// Transient error while querying the E2EE crypto store for sender device verification.
+    /// Fail-closed (does not deliver or record `event_id`), eligible for bounded retry within TTL.
+    TransientVerificationError { reason: String },
     /// Rejected because the message predates daemon startup, exceeded TTL, or skewed too far ahead.
     RejectedStale,
     /// Rejected because the trimmed prompt exceeded [`MAX_INBOUND_PROMPT_BYTES`].
@@ -236,8 +239,9 @@ impl InboundDispatcher {
                 return InboundDecision::RejectedUnverifiedDevice;
             }
             Err(err) => {
-                warn!(event_id = %prompt.event_id, error = %err, "failed to verify sender device; rejecting fail-closed");
-                return InboundDecision::RejectedUnverifiedDevice;
+                let reason = err.to_string();
+                warn!(event_id = %prompt.event_id, error = %reason, "transient error verifying sender device; failing closed for retry");
+                return InboundDecision::TransientVerificationError { reason };
             }
         }
 
@@ -350,6 +354,21 @@ impl InboundDispatcher {
         .map_err(|err| err.to_string())
     }
 
+    /// Posts an idempotent delivery-failure notice to `room_id` when live device verification
+    /// could not be confirmed before retries or TTL were exhausted.
+    pub async fn notify_verification_lookup_failure(
+        &self,
+        room_id: &str,
+        source_event_id: &str,
+        reason: &str,
+    ) {
+        let notice = format!(
+            "[전송 실패] 발신자 기기 검증 상태를 확인할 수 없어 요청을 실행하지 않았습니다: {reason}"
+        );
+        self.notify_delivery_failure(room_id, source_event_id, &notice)
+            .await;
+    }
+
     async fn notify_delivery_failure(&self, room_id: &str, source_event_id: &str, message: &str) {
         let txn_id = inbound_notice_txn_id(room_id, source_event_id);
         if let Err(err) = self
@@ -383,8 +402,7 @@ pub fn strip_reply_fallback(body: &str) -> &str {
             offset += line.len();
         } else if trimmed.is_empty() {
             offset += line.len();
-            let rest = &body[offset..];
-            return if rest.trim().is_empty() { body } else { rest };
+            return &body[offset..];
         } else {
             return body;
         }

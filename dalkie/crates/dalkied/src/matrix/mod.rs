@@ -3,7 +3,7 @@
 
 pub mod fake;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -51,7 +51,7 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::daemon::now_unix_ms;
-use crate::inbound::{InboundDispatcher, strip_reply_fallback};
+use crate::inbound::{InboundDecision, InboundDispatcher, strip_reply_fallback};
 use crate::notifications::NotificationCoordinator;
 use crate::store::{SessionStore, StoreError};
 
@@ -65,6 +65,8 @@ const MATRIX_TYPING_TIMEOUT: Duration = Duration::from_secs(15);
 const INITIAL_SYNC_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_SYNC_BACKOFF: Duration = Duration::from_secs(60);
 const PENDING_UTD_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
+const DEVICE_VERIFY_RETRY_BASE: Duration = Duration::from_secs(1);
+const DEVICE_VERIFY_MAX_RETRIES: u32 = 4;
 const MAX_CONCURRENT_INBOUND_PROMPTS: usize = 32;
 const PER_ROOM_INBOUND_QUEUE_CAPACITY: usize = 64;
 const MAX_PENDING_UTD_EVENTS: usize = 128;
@@ -758,33 +760,56 @@ impl MatrixMessenger {
             )
             .await;
 
-            // Process joined room timelines (including limited-timeline gap recovery for mapped
-            // local rooms) BEFORE advancing `next_batch`.
-            if let Err(err) = self
-                .process_sync_response(
-                    &response,
-                    next_batch.as_deref(),
-                    batch_received_at_ms,
-                    &mut pending_utd,
-                    &dispatcher,
-                    &room_queues,
-                    &permits,
-                    &shutdown,
-                )
-                .await
-            {
-                was_disconnected = true;
-                warn!(
-                    error = %err,
-                    backoff_secs = backoff.as_secs(),
-                    "failed to recover limited Matrix timeline before advancing cursor; retrying"
-                );
-                if sleep_until_shutdown(backoff, &mut shutdown).await {
-                    info!("stopping Matrix inbound sync loop during gap-recovery backoff");
+            // Process joined room timelines (including limited-timeline gap recovery and room-
+            // mapping lookups) against this RETAINED sync response BEFORE committing `next_batch`,
+            // marking completed rooms so retries never re-enqueue already-processed rooms.
+            let mut completed_rooms: HashSet<OwnedRoomId> = HashSet::new();
+            let mut response_backoff = INITIAL_SYNC_BACKOFF;
+            loop {
+                if *shutdown.borrow() {
+                    info!("stopping Matrix inbound sync loop");
                     return Ok(());
                 }
-                backoff = (backoff * 2).min(MAX_SYNC_BACKOFF);
-                continue;
+                match self
+                    .process_sync_response(
+                        &response,
+                        next_batch.as_deref(),
+                        batch_received_at_ms,
+                        &mut completed_rooms,
+                        &mut pending_utd,
+                        &dispatcher,
+                        &room_queues,
+                        &permits,
+                        &mut shutdown,
+                    )
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(err) => {
+                        if *shutdown.borrow() {
+                            info!("stopping Matrix inbound sync loop during shutdown");
+                            return Ok(());
+                        }
+                        was_disconnected = true;
+                        warn!(
+                            error = %err,
+                            backoff_secs = response_backoff.as_secs(),
+                            "failed to finish processing retained Matrix sync response; retrying unfinished rooms before advancing cursor"
+                        );
+                        if sleep_until_shutdown(response_backoff, &mut shutdown).await {
+                            info!(
+                                "stopping Matrix inbound sync loop during retained-response retry backoff"
+                            );
+                            return Ok(());
+                        }
+                        response_backoff = (response_backoff * 2).min(MAX_SYNC_BACKOFF);
+                    }
+                }
+            }
+
+            if *shutdown.borrow() {
+                info!("stopping Matrix inbound sync loop");
+                return Ok(());
             }
 
             next_batch = Some(response.next_batch);
@@ -810,29 +835,48 @@ impl MatrixMessenger {
         response: &SyncResponse,
         since_token: Option<&str>,
         received_at_ms: u64,
+        completed_rooms: &mut HashSet<OwnedRoomId>,
         pending_utd: &mut Vec<PendingUtdEvent>,
         dispatcher: &Arc<InboundDispatcher>,
         room_queues: &RoomQueueMap,
         permits: &Arc<Semaphore>,
-        shutdown: &watch::Receiver<bool>,
+        shutdown: &mut watch::Receiver<bool>,
     ) -> Result<(), MatrixError> {
         for (room_id, joined) in &response.rooms.joined {
             if *shutdown.borrow() {
                 return Ok(());
             }
+            if completed_rooms.contains(room_id) {
+                continue;
+            }
             let Some(room) = self.client.get_room(room_id) else {
+                completed_rooms.insert(room_id.clone());
                 continue;
             };
             if room.state() != RoomState::Joined {
+                completed_rooms.insert(room_id.clone());
                 continue;
             }
             let room_id_str = room_id.to_string();
-            match dispatcher.is_mapped_local_room(&room_id_str).await {
+            let mapped = tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    dispatcher.is_mapped_local_room(&room_id_str).await
+                }
+                res = dispatcher.is_mapped_local_room(&room_id_str) => res,
+            };
+            match mapped {
                 Ok(true) => {}
-                Ok(false) => continue,
-                Err(err) => {
-                    warn!(room_id = %room_id_str, error = %err, "failed to check local room mapping");
+                Ok(false) => {
+                    completed_rooms.insert(room_id.clone());
                     continue;
+                }
+                Err(err) => {
+                    return Err(MatrixError::Sdk(format!(
+                        "failed to check local room mapping for `{room_id_str}`: {err}"
+                    )));
                 }
             }
 
@@ -841,18 +885,18 @@ impl MatrixMessenger {
                 && let Some(since) = since_token
                 && let Some(prev_batch) = joined.timeline.prev_batch.as_deref()
             {
-                recovered_events = recover_limited_timeline_gap(
-                    &room,
-                    prev_batch,
-                    since,
-                    dispatcher.daemon_started_at_ms(),
-                    received_at_ms,
-                    dispatcher.stale_request_ttl_ms(),
-                )
-                .await?;
+                let Some(events) =
+                    recover_limited_timeline_gap(&room, prev_batch, since, shutdown).await?
+                else {
+                    return Ok(());
+                };
+                recovered_events = events;
             }
 
             for timeline_event in recovered_events.iter().chain(joined.timeline.events.iter()) {
+                if *shutdown.borrow() {
+                    return Ok(());
+                }
                 self.handle_timeline_event(
                     room_id,
                     timeline_event,
@@ -865,6 +909,7 @@ impl MatrixMessenger {
                 )
                 .await;
             }
+            completed_rooms.insert(room_id.clone());
         }
         Ok(())
     }
@@ -965,7 +1010,14 @@ impl MatrixMessenger {
                 let MessageType::Text(text) = ev.content.msgtype else {
                     return;
                 };
-                let body = if matches!(ev.content.relates_to, Some(Relation::Reply { .. })) {
+                let is_genuine_reply = match ev.content.relates_to {
+                    Some(Relation::Reply { .. }) => true,
+                    Some(Relation::Thread(ref thread)) => {
+                        thread.in_reply_to.is_some() && !thread.is_falling_back
+                    }
+                    _ => false,
+                };
+                let body = if is_genuine_reply {
                     strip_reply_fallback(&text.body).to_owned()
                 } else {
                     text.body
@@ -1045,43 +1097,45 @@ impl MatrixMessenger {
     }
 }
 
+/// Paginates backward from `prev_batch` toward `since_token`, returning `Ok(None)` if
+/// `shutdown` is signaled while a request is in flight. Continues across empty chunks whenever
+/// `end` advances, and stops based solely on pagination progress or the bounded page budget so a
+/// single out-of-order stale event cannot hide a newer reply on an earlier page.
 async fn recover_limited_timeline_gap(
     room: &Room,
     prev_batch: &str,
     since_token: &str,
-    daemon_started_at_ms: u64,
-    now_ms: u64,
-    stale_ttl_ms: u64,
-) -> Result<Vec<TimelineEvent>, MatrixError> {
-    let min_fresh_ts = daemon_started_at_ms.max(now_ms.saturating_sub(stale_ttl_ms));
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Option<Vec<TimelineEvent>>, MatrixError> {
     let mut cursor = prev_batch.to_owned();
     let mut pages_oldest_first: Vec<Vec<TimelineEvent>> = Vec::new();
 
     for _ in 0..MAX_GAP_RECOVERY_PAGES {
+        if *shutdown.borrow() {
+            return Ok(None);
+        }
         let mut options = MessagesOptions::backward().from(cursor.as_str());
         options.to = Some(since_token.to_owned());
         options.limit = uint!(50);
 
-        let page = room.messages(options).await.map_err(|err| {
-            MatrixError::Sdk(format!("limited-timeline pagination failed: {err}"))
-        })?;
-        if page.chunk.is_empty() {
-            break;
+        let page = tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            res = room.messages(options) => res.map_err(|err| {
+                MatrixError::Sdk(format!("limited-timeline pagination failed: {err}"))
+            })?,
+        };
+
+        if !page.chunk.is_empty() {
+            let mut chronological = page.chunk;
+            chronological.reverse();
+            pages_oldest_first.push(chronological);
         }
 
-        let reached_stale = page
-            .chunk
-            .iter()
-            .filter_map(|ev| ev.timestamp.map(|ts| u64::from(ts.get())))
-            .any(|ts_ms| ts_ms < min_fresh_ts);
-
-        let mut chronological = page.chunk;
-        chronological.reverse();
-        pages_oldest_first.push(chronological);
-
-        if reached_stale {
-            break;
-        }
         let Some(next_end) = page.end else {
             break;
         };
@@ -1092,7 +1146,7 @@ async fn recover_limited_timeline_gap(
     }
 
     pages_oldest_first.reverse();
-    Ok(pages_oldest_first.into_iter().flatten().collect())
+    Ok(Some(pages_oldest_first.into_iter().flatten().collect()))
 }
 
 async fn sleep_until_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
@@ -1213,9 +1267,42 @@ fn spawn_room_worker(
                 break;
             }
             let (prompt, received_at_ms) = next;
-            let _ = dispatcher
-                .handle_inbound_with_clock(prompt, received_at_ms, now_unix_ms)
-                .await;
+            let mut verify_backoff = DEVICE_VERIFY_RETRY_BASE;
+            let mut verify_attempts = 0u32;
+            loop {
+                let decision = dispatcher
+                    .handle_inbound_with_clock(prompt.clone(), received_at_ms, now_unix_ms)
+                    .await;
+                match decision {
+                    InboundDecision::TransientVerificationError { reason } => {
+                        verify_attempts = verify_attempts.saturating_add(1);
+                        let expired = now_unix_ms().saturating_sub(prompt.origin_server_ts_ms)
+                            > dispatcher.stale_request_ttl_ms();
+                        if verify_attempts > DEVICE_VERIFY_MAX_RETRIES || expired {
+                            warn!(
+                                room_id = %prompt.room_id,
+                                event_id = %prompt.event_id,
+                                attempts = verify_attempts,
+                                error = %reason,
+                                "exhausted transient device verification retries; surfacing failure notice"
+                            );
+                            dispatcher
+                                .notify_verification_lookup_failure(
+                                    &prompt.room_id,
+                                    &prompt.event_id,
+                                    &reason,
+                                )
+                                .await;
+                            break;
+                        }
+                        if sleep_until_shutdown(verify_backoff, &mut shutdown).await {
+                            break;
+                        }
+                        verify_backoff = (verify_backoff * 2).min(Duration::from_secs(8));
+                    }
+                    _ => break,
+                }
+            }
             drop(permit);
         }
         let mut guard = queues_ref.lock().await;

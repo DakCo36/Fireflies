@@ -4,6 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use dalkie_core::config::Config;
@@ -100,7 +101,13 @@ async fn run(cli: DaemonCli) -> Result<(), Box<dyn std::error::Error>> {
     let result = run_daemon(core, rx).await;
     let _ = tx.send(true);
     shutdown_task.abort();
-    if let Some(task) = sync_task {
+    if let Some(mut task) = sync_task
+        && tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .is_err()
+    {
+        warn!("timed out waiting for Matrix inbound sync task to exit; aborting");
+        task.abort();
         let _ = task.await;
     }
     result?;
