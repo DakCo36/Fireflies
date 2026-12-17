@@ -29,9 +29,8 @@ const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STATUS_SESSIONS: usize = 128;
 const MAX_CONCURRENT_BLOCKING_IPC: usize = 16;
 const PENDING_ALERT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-/// Per-room refresh cadence targeting the `(3s, 4s)` window between `matrix-sdk`'s 3-second
-/// `TYPING_NOTICE_RESEND_TIMEOUT` and Matrix's 4-second `TYPING_NOTICE_TIMEOUT`.
-const RUNNING_TYPING_REFRESH_INTERVAL: Duration = Duration::from_millis(3_300);
+/// Per-room refresh cadence keeping the 15-second Matrix typing indicator active with ample headroom.
+const RUNNING_TYPING_REFRESH_INTERVAL: Duration = Duration::from_secs(6);
 
 /// Core request processor coordinating session registration, adapter dispatch, and status queries.
 pub struct DaemonCore {

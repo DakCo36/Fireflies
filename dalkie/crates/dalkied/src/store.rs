@@ -56,19 +56,23 @@ pub enum StoreError {
     LockPoisoned,
 }
 
+/// Canonical Matrix Room binding persisted per session key independently of the bounded
+/// active-session table and detached-alert lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomBinding {
+    /// Bound Matrix Room ID.
+    pub room_id: String,
+    /// Whether `room_id` has been linked to the machine's Matrix Space via `m.space.child`.
+    #[serde(default)]
+    pub space_linked: bool,
+}
+
 /// Undelivered terminal alert preserved independently when its unbound completed session record
 /// is evicted to admit a newer local session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetachedPendingAlert {
     /// Original session identifier used to provision or look up the target Matrix Room.
     pub key: SessionKey,
-    /// Matrix Room ID persisted directly on detached alerts so delivery never requires a free
-    /// session-table slot when the store is full of active or room-bound sessions.
-    #[serde(default)]
-    pub room_id: Option<String>,
-    /// Whether `room_id` has already been linked to the machine's Matrix Space via `m.space.child`.
-    #[serde(default)]
-    pub space_linked: bool,
     /// Pending terminal alert payload and stable idempotent Matrix transaction ID.
     pub alert: PendingTerminalAlert,
 }
@@ -117,6 +121,27 @@ pub trait SessionStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Lists `(key, txn_id)` pairs for queued detached terminal alerts without cloning alert bodies.
+    fn list_detached_alert_keys(&self) -> Result<Vec<(SessionKey, String)>, StoreError> {
+        Ok(self
+            .list_detached_alerts()?
+            .into_iter()
+            .map(|entry| (entry.key, entry.alert.txn_id))
+            .collect())
+    }
+
+    /// Looks up a single detached terminal alert by `(key, txn_id)` without cloning the full outbox.
+    fn get_detached_alert(
+        &self,
+        key: &SessionKey,
+        txn_id: &str,
+    ) -> Result<Option<DetachedPendingAlert>, StoreError> {
+        Ok(self
+            .list_detached_alerts()?
+            .into_iter()
+            .find(|entry| entry.key == *key && entry.alert.txn_id == txn_id))
+    }
+
     /// Updates or removes a detached terminal alert identified by `(key, txn_id)`.
     ///
     /// Returning `false` from `update` removes the alert from the detached outbox.
@@ -130,16 +155,30 @@ pub trait SessionStore: Send + Sync {
         Ok(())
     }
 
-    /// Persists a Matrix Room binding onto all detached alerts belonging to `key` without
-    /// consuming a slot in the bounded session map.
-    fn bind_detached_room(
+    /// Looks up the canonical Matrix Room binding for `key`, whether or not the session is
+    /// currently present in the bounded session table.
+    fn get_room_binding(&self, key: &SessionKey) -> Result<Option<RoomBinding>, StoreError> {
+        Ok(self.get_session(key)?.and_then(|rec| {
+            rec.room_id.map(|room_id| RoomBinding {
+                room_id,
+                space_linked: rec.space_linked,
+            })
+        }))
+    }
+
+    /// Persists the canonical Matrix Room binding for `key` independently of session-table
+    /// capacity and reconciles any currently attached session record atomically.
+    fn set_room_binding(
         &self,
         key: &SessionKey,
         room_id: &str,
         space_linked: bool,
-    ) -> Result<(), StoreError> {
-        let _ = (key, room_id, space_linked);
-        Ok(())
+    ) -> Result<RoomBinding, StoreError> {
+        let _ = key;
+        Ok(RoomBinding {
+            room_id: room_id.to_owned(),
+            space_linked,
+        })
     }
 }
 
@@ -155,6 +194,8 @@ struct PersistedState {
     #[serde(default)]
     machine_spaces: BTreeMap<String, String>,
     #[serde(default)]
+    session_rooms: BTreeMap<String, RoomBinding>,
+    #[serde(default)]
     sessions: BTreeMap<String, SessionRecord>,
     #[serde(default)]
     detached_alerts: Vec<DetachedPendingAlert>,
@@ -169,6 +210,7 @@ impl Default for PersistedState {
         Self {
             schema_version: STORE_SCHEMA_VERSION,
             machine_spaces: BTreeMap::new(),
+            session_rooms: BTreeMap::new(),
             sessions: BTreeMap::new(),
             detached_alerts: Vec::new(),
             max_turn_generation: 0,
@@ -219,28 +261,42 @@ impl JsonSessionStore {
                 });
             }
             let mut seen_rooms: BTreeMap<String, String> = BTreeMap::new();
-            for record in parsed.sessions.values() {
-                let owner = record.key.storage_key();
-                if let Some(room_id) = record.room_id.as_deref()
-                    && let Some(prev) = seen_rooms.insert(room_id.to_owned(), owner.clone())
-                    && prev != owner
+            for (owner, binding) in &parsed.session_rooms {
+                if let Some(prev) = seen_rooms.insert(binding.room_id.clone(), owner.clone())
+                    && prev != *owner
                 {
                     return Err(StoreError::Corrupted {
                         path: path.clone(),
-                        reason: format!("duplicate room_id `{room_id}` across sessions"),
+                        reason: format!(
+                            "duplicate room_id `{}` across room bindings",
+                            binding.room_id
+                        ),
                     });
                 }
             }
-            for detached in &parsed.detached_alerts {
-                let owner = detached.key.storage_key();
-                if let Some(room_id) = detached.room_id.as_deref()
-                    && let Some(prev) = seen_rooms.insert(room_id.to_owned(), owner.clone())
-                    && prev != owner
-                {
-                    return Err(StoreError::Corrupted {
-                        path: path.clone(),
-                        reason: format!("duplicate room_id `{room_id}` across detached alerts"),
-                    });
+            for record in parsed.sessions.values() {
+                let owner = record.key.storage_key();
+                if let Some(room_id) = record.room_id.as_deref() {
+                    if let Some(prev) = seen_rooms.insert(room_id.to_owned(), owner.clone())
+                        && prev != owner
+                    {
+                        return Err(StoreError::Corrupted {
+                            path: path.clone(),
+                            reason: format!("duplicate room_id `{room_id}` across sessions"),
+                        });
+                    }
+                    parsed
+                        .session_rooms
+                        .entry(owner)
+                        .and_modify(|existing| {
+                            if existing.room_id == room_id {
+                                existing.space_linked |= record.space_linked;
+                            }
+                        })
+                        .or_insert_with(|| RoomBinding {
+                            room_id: room_id.to_owned(),
+                            space_linked: record.space_linked,
+                        });
                 }
             }
             parsed.max_turn_generation = compute_max_turn_generation(&parsed);
@@ -357,18 +413,22 @@ impl SessionStore for JsonSessionStore {
                     fresh.turn_generation = guard.max_turn_generation;
                 }
                 if fresh.room_id.is_none()
-                    && let Some(detached) = guard
-                        .detached_alerts
-                        .iter()
-                        .find(|entry| entry.key == *key && entry.room_id.is_some())
+                    && let Some(binding) = guard.session_rooms.get(&storage_key)
                 {
-                    fresh.room_id = detached.room_id.clone();
-                    fresh.space_linked = detached.space_linked;
+                    fresh.room_id = Some(binding.room_id.clone());
+                    fresh.space_linked = binding.space_linked;
                 }
                 fresh
             }
         };
         mutate(&mut candidate);
+
+        if candidate.room_id.is_none()
+            && let Some(binding) = guard.session_rooms.get(&storage_key)
+        {
+            candidate.room_id = Some(binding.room_id.clone());
+            candidate.space_linked = binding.space_linked;
+        }
 
         if candidate.key != *key {
             return Err(StoreError::InvalidInput(
@@ -387,19 +447,20 @@ impl SessionStore for JsonSessionStore {
                     existing_key: existing_key.clone(),
                 });
             }
-            if let Some(conflict) = guard
-                .detached_alerts
+            if let Some((existing_key, _)) = guard
+                .session_rooms
                 .iter()
-                .find(|entry| entry.key != *key && entry.room_id.as_deref() == Some(room_id))
+                .find(|(k, binding)| *k != &storage_key && binding.room_id == room_id)
             {
                 return Err(StoreError::RoomConflict {
                     room_id: room_id.to_owned(),
-                    existing_key: conflict.key.storage_key(),
+                    existing_key: existing_key.clone(),
                 });
             }
         }
 
         let backup_sessions = guard.sessions.clone();
+        let backup_rooms = guard.session_rooms.clone();
         let backup_detached = guard.detached_alerts.clone();
         let backup_max_gen = guard.max_turn_generation;
         let is_new_session = !guard.sessions.contains_key(&storage_key);
@@ -419,10 +480,28 @@ impl SessionStore for JsonSessionStore {
             .map(|alert| alert.turn_generation)
             .fold(candidate.turn_generation, u64::max);
         guard.max_turn_generation = guard.max_turn_generation.max(candidate_max_gen);
+        if let Some(ref room_id) = candidate.room_id {
+            guard
+                .session_rooms
+                .entry(storage_key.clone())
+                .and_modify(|binding| {
+                    if binding.room_id == *room_id {
+                        binding.space_linked |= candidate.space_linked;
+                    } else {
+                        binding.room_id = room_id.clone();
+                        binding.space_linked = candidate.space_linked;
+                    }
+                })
+                .or_insert_with(|| RoomBinding {
+                    room_id: room_id.clone(),
+                    space_linked: candidate.space_linked,
+                });
+        }
         guard.sessions.insert(storage_key, candidate.clone());
 
         if let Err(err) = self.persist(&guard) {
             guard.sessions = backup_sessions;
+            guard.session_rooms = backup_rooms;
             guard.detached_alerts = backup_detached;
             guard.max_turn_generation = backup_max_gen;
             return Err(err);
@@ -523,6 +602,28 @@ impl SessionStore for JsonSessionStore {
         Ok(guard.detached_alerts.clone())
     }
 
+    fn list_detached_alert_keys(&self) -> Result<Vec<(SessionKey, String)>, StoreError> {
+        let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(guard
+            .detached_alerts
+            .iter()
+            .map(|entry| (entry.key.clone(), entry.alert.txn_id.clone()))
+            .collect())
+    }
+
+    fn get_detached_alert(
+        &self,
+        key: &SessionKey,
+        txn_id: &str,
+    ) -> Result<Option<DetachedPendingAlert>, StoreError> {
+        let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(guard
+            .detached_alerts
+            .iter()
+            .find(|entry| entry.key == *key && entry.alert.txn_id == txn_id)
+            .cloned())
+    }
+
     fn update_detached_alert(
         &self,
         key: &SessionKey,
@@ -547,12 +648,31 @@ impl SessionStore for JsonSessionStore {
         Ok(())
     }
 
-    fn bind_detached_room(
+    fn get_room_binding(&self, key: &SessionKey) -> Result<Option<RoomBinding>, StoreError> {
+        let guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let storage_key = key.storage_key();
+        if let Some(binding) = guard.session_rooms.get(&storage_key) {
+            return Ok(Some(binding.clone()));
+        }
+        Ok(guard.sessions.get(&storage_key).and_then(|rec| {
+            rec.room_id.as_ref().map(|room_id| RoomBinding {
+                room_id: room_id.clone(),
+                space_linked: rec.space_linked,
+            })
+        }))
+    }
+
+    fn set_room_binding(
         &self,
         key: &SessionKey,
         room_id: &str,
         space_linked: bool,
-    ) -> Result<(), StoreError> {
+    ) -> Result<RoomBinding, StoreError> {
+        if key.machine_id.trim().is_empty() || key.session_id.trim().is_empty() {
+            return Err(StoreError::InvalidInput(
+                "session key machine_id and session_id must not be empty",
+            ));
+        }
         if room_id.trim().is_empty() {
             return Err(StoreError::InvalidInput("room_id must not be empty"));
         }
@@ -566,31 +686,50 @@ impl SessionStore for JsonSessionStore {
                 existing_key: existing_key.clone(),
             });
         }
-        if let Some(conflict) = guard
-            .detached_alerts
+        if let Some((existing_key, _)) = guard
+            .session_rooms
             .iter()
-            .find(|entry| entry.key != *key && entry.room_id.as_deref() == Some(room_id))
+            .find(|(k, binding)| *k != &storage_key && binding.room_id == room_id)
         {
             return Err(StoreError::RoomConflict {
                 room_id: room_id.to_owned(),
-                existing_key: conflict.key.storage_key(),
+                existing_key: existing_key.clone(),
             });
         }
 
-        let backup = guard.detached_alerts.clone();
-        let mut changed = false;
-        for entry in &mut guard.detached_alerts {
-            if entry.key == *key {
-                entry.room_id = Some(room_id.to_owned());
-                entry.space_linked = entry.space_linked || space_linked;
-                changed = true;
+        let backup_rooms = guard.session_rooms.clone();
+        let backup_sessions = guard.sessions.clone();
+
+        let effective = match guard.session_rooms.get(&storage_key).cloned() {
+            Some(mut existing) => {
+                if existing.room_id == room_id && space_linked {
+                    existing.space_linked = true;
+                }
+                existing
+            }
+            None => RoomBinding {
+                room_id: room_id.to_owned(),
+                space_linked,
+            },
+        };
+        guard
+            .session_rooms
+            .insert(storage_key.clone(), effective.clone());
+        if let Some(session) = guard.sessions.get_mut(&storage_key) {
+            if session.room_id.is_none() {
+                session.room_id = Some(effective.room_id.clone());
+            }
+            if session.room_id.as_deref() == Some(effective.room_id.as_str()) {
+                session.space_linked |= effective.space_linked;
             }
         }
-        if changed && let Err(err) = self.persist(&guard) {
-            guard.detached_alerts = backup;
+
+        if let Err(err) = self.persist(&guard) {
+            guard.session_rooms = backup_rooms;
+            guard.sessions = backup_sessions;
             return Err(err);
         }
-        Ok(())
+        Ok(effective)
     }
 }
 
@@ -702,20 +841,12 @@ fn evict_one_inactive_session(
     if let Some(key) = victim
         && let Some(evicted) = sessions.remove(&key)
     {
-        let existing_room = detached_alerts
-            .iter()
-            .find(|entry| entry.key == evicted.key && entry.room_id.is_some())
-            .map(|entry| (entry.room_id.clone(), entry.space_linked));
-        let (inherited_room_id, inherited_space_linked) = existing_room.unwrap_or((None, false));
-
         for alert in evicted.pending_terminal_alerts {
             if !detached_alerts.iter().any(|existing| {
                 existing.key == evicted.key && existing.alert.txn_id == alert.txn_id
             }) {
                 detached_alerts.push(DetachedPendingAlert {
                     key: evicted.key.clone(),
-                    room_id: inherited_room_id.clone(),
-                    space_linked: inherited_space_linked,
                     alert,
                 });
             }

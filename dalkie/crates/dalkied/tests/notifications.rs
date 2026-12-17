@@ -831,7 +831,8 @@ async fn detached_alert_delivers_at_full_capacity_and_returning_session_gets_new
         "room created once and persisted on detached alert"
     );
 
-    // Retry after space-link recovers must reuse the persisted detached room ID and deliver.
+    // Retry after space-link recovers must reuse the persisted room binding and deliver once.
+    let reused_room_id = messenger.rooms()[0].room_id.clone();
     messenger.set_fail_space_link(false);
     let drained = notifier
         .retry_pending_terminal_alerts(600)
@@ -841,12 +842,27 @@ async fn detached_alert_delivers_at_full_capacity_and_returning_session_gets_new
     assert_eq!(
         messenger.rooms().len(),
         1,
-        "retry must reuse persisted detached room instead of creating an orphan room"
+        "retry must reuse persisted room binding instead of creating an orphan room"
+    );
+    let delivered_detached: Vec<_> = messenger
+        .messages()
+        .into_iter()
+        .filter(|m| {
+            m.room_id == reused_room_id
+                && m.replaces_event_id.is_none()
+                && m.body.contains("first offline completion")
+        })
+        .collect();
+    assert_eq!(
+        delivered_detached.len(),
+        1,
+        "detached retry must deliver exactly one terminal message to the reused room"
     );
     assert!(store.list_detached_alerts().expect("detached").is_empty());
 
-    // Free one slot and re-admit `evicted-sess` for another ID-less turn offline: it must get a
-    // strictly higher turn_generation and a distinct txn_id.
+    // Free one slot and re-admit `evicted-sess` for another ID-less turn offline: it must retain
+    // its canonical room binding even after the detached alert was deleted, and receive a strictly
+    // higher turn_generation and distinct txn_id.
     let mut idle_slot = store
         .get_session(&SessionKey::new("laptop", AgentKind::Codex, "running-0"))
         .expect("get")
@@ -871,6 +887,12 @@ async fn detached_alert_delivers_at_full_capacity_and_returning_session_gets_new
         .get_session(&evicted_key)
         .expect("get returned")
         .expect("re-admitted");
+    assert_eq!(
+        returned.room_id.as_deref(),
+        Some(reused_room_id.as_str()),
+        "readmitted session must reuse the canonical room binding persisted during detached delivery"
+    );
+    assert!(returned.space_linked);
     assert!(returned.turn_generation > 1);
     assert_ne!(returned.pending_terminal_alerts[0].txn_id, first_txn);
 }

@@ -213,21 +213,22 @@ impl NotificationCoordinator {
                         let captured_gen = live_record.turn_generation;
                         let event_id = self.messenger.send_message(&room_id, &body).await?;
                         self.mutate_session(key, &live_record, move |rec| {
-                            if rec.turn_generation == captured_gen {
-                                if matches!(
+                            if rec.turn_generation == captured_gen
+                                && matches!(
                                     rec.status,
                                     SessionState::Running | SessionState::WaitingApproval
-                                ) && rec.progress_event_id.is_none()
-                                {
-                                    rec.progress_event_id = Some(event_id.clone());
-                                } else if let Some(pending) =
-                                    rec.pending_terminal_alerts.iter_mut().find(|a| {
-                                        a.turn_generation == captured_gen
-                                            && a.progress_event_id.is_none()
-                                    })
-                                {
-                                    pending.progress_event_id = Some(event_id.clone());
-                                }
+                                )
+                                && rec.progress_event_id.is_none()
+                            {
+                                rec.progress_event_id = Some(event_id.clone());
+                            }
+                            if let Some(pending) =
+                                rec.pending_terminal_alerts.iter_mut().find(|a| {
+                                    a.turn_generation == captured_gen
+                                        && a.progress_event_id.is_none()
+                                })
+                            {
+                                pending.progress_event_id = Some(event_id.clone());
                             }
                         })
                         .await?;
@@ -356,15 +357,13 @@ impl NotificationCoordinator {
             }
         }
 
-        let detached_alerts = {
+        let detached_keys = {
             let store = Arc::clone(&self.store);
-            tokio::task::spawn_blocking(move || store.list_detached_alerts())
+            tokio::task::spawn_blocking(move || store.list_detached_alert_keys())
                 .await
                 .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??
         };
-        for detached in detached_alerts {
-            let key = detached.key.clone();
-            let txn_id = detached.alert.txn_id.clone();
+        for (key, txn_id) in detached_keys {
             let session_mutex = self.acquire_session_lock(&key.storage_key()).await;
             let _guard = session_mutex.lock().await;
             match self
@@ -560,15 +559,13 @@ impl NotificationCoordinator {
             }
         }
 
-        let detached_alerts = {
+        let detached_keys = {
             let store = Arc::clone(&self.store);
-            tokio::task::spawn_blocking(move || store.list_detached_alerts())
+            tokio::task::spawn_blocking(move || store.list_detached_alert_keys())
                 .await
                 .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??
         };
-        for detached in detached_alerts {
-            let key = detached.key.clone();
-            let txn_id = detached.alert.txn_id.clone();
+        for (key, txn_id) in detached_keys {
             let session_mutex = self.acquire_session_lock(&key.storage_key()).await;
             let _guard = session_mutex.lock().await;
             if let Err(err) = self.drain_detached_alert(&key, &txn_id, now_ms, true).await {
@@ -606,7 +603,10 @@ impl NotificationCoordinator {
             return Ok(false);
         }
 
-        let room_id = self.ensure_room_for_detached(&detached, now_ms).await?;
+        let room_id = self
+            .provisioner
+            .ensure_room_binding(&detached.key, &detached.alert.cwd)
+            .await?;
 
         let final_body = format_terminal_message(
             detached.alert.state,
@@ -674,50 +674,6 @@ impl NotificationCoordinator {
         }
     }
 
-    async fn ensure_room_for_detached(
-        &self,
-        detached: &DetachedPendingAlert,
-        now_ms: u64,
-    ) -> Result<String, MatrixError> {
-        if self.load_session(&detached.key).await?.is_some() {
-            return self
-                .provisioner
-                .ensure_room_for_session(&detached.key, &detached.alert.cwd, now_ms)
-                .await;
-        }
-
-        if let Some(ref room_id) = detached.room_id
-            && detached.space_linked
-        {
-            return Ok(room_id.clone());
-        }
-
-        let space_id = self
-            .provisioner
-            .ensure_space_for_machine(&detached.key.machine_id)
-            .await?;
-
-        let room_id = match detached.room_id.clone() {
-            Some(existing_room) => existing_room,
-            None => {
-                let created_room = self
-                    .messenger
-                    .ensure_session_room(&space_id, &detached.key, &detached.alert.cwd)
-                    .await?;
-                self.bind_detached_room(&detached.key, &created_room, false)
-                    .await?;
-                created_room
-            }
-        };
-
-        self.messenger
-            .link_room_to_space(&space_id, &room_id)
-            .await?;
-        self.bind_detached_room(&detached.key, &room_id, true)
-            .await?;
-        Ok(room_id)
-    }
-
     async fn load_detached_alert(
         &self,
         key: &SessionKey,
@@ -726,27 +682,10 @@ impl NotificationCoordinator {
         let store = Arc::clone(&self.store);
         let key = key.clone();
         let txn_id = txn_id.to_owned();
-        let all = tokio::task::spawn_blocking(move || store.list_detached_alerts())
+        tokio::task::spawn_blocking(move || store.get_detached_alert(&key, &txn_id))
             .await
-            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
-        Ok(all
-            .into_iter()
-            .find(|entry| entry.key == key && entry.alert.txn_id == txn_id))
-    }
-
-    async fn bind_detached_room(
-        &self,
-        key: &SessionKey,
-        room_id: &str,
-        space_linked: bool,
-    ) -> Result<(), MatrixError> {
-        let store = Arc::clone(&self.store);
-        let key = key.clone();
-        let room_id = room_id.to_owned();
-        tokio::task::spawn_blocking(move || store.bind_detached_room(&key, &room_id, space_linked))
-            .await
-            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
-        Ok(())
+            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))?
+            .map_err(MatrixError::from)
     }
 
     async fn update_detached_alert<F>(
