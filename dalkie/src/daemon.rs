@@ -135,49 +135,70 @@ impl DaemonCore {
 
         self.store.update_session(&key, default, &mut |record| {
             let previous_updated_at = record.updated_at_ms;
-            if !event.cwd.trim().is_empty()
-                && (record.cwd.trim().is_empty() || event.occurred_at_ms >= previous_updated_at)
-            {
+            let is_fresh = event.occurred_at_ms >= previous_updated_at;
+            if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
                 record.cwd = event.cwd.clone();
             }
             record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
 
             match event.kind {
                 AgentEventKind::SessionStart => {
-                    if record.status == SessionState::Completed
-                        || record.status == SessionState::Failed
-                        || record.status == SessionState::Interrupted
+                    if is_fresh
+                        && (record.status == SessionState::Completed
+                            || record.status == SessionState::Failed
+                            || record.status == SessionState::Interrupted)
                     {
                         record.status = SessionState::Idle;
                     }
                 }
                 AgentEventKind::SessionEnd => {
-                    record.status = SessionState::Idle;
-                    record.active_turn_id = None;
-                    record.progress_event_id = None;
+                    if is_fresh {
+                        record.status = SessionState::Idle;
+                        record.active_turn_id = None;
+                        record.progress_event_id = None;
+                    }
                 }
                 AgentEventKind::TurnStarted
                 | AgentEventKind::ToolStarted
                 | AgentEventKind::ToolFinished => {
-                    record.status = SessionState::Running;
-                    if let Some(turn_id) = &event.turn_id {
-                        record.active_turn_id = Some(turn_id.clone());
+                    if is_fresh {
+                        record.status = SessionState::Running;
+                        if let Some(turn_id) = &event.turn_id {
+                            record.active_turn_id = Some(turn_id.clone());
+                        }
                     }
                 }
                 AgentEventKind::ApprovalRequested => {
-                    record.status = SessionState::WaitingApproval;
-                    if let Some(turn_id) = &event.turn_id {
-                        record.active_turn_id = Some(turn_id.clone());
+                    if is_fresh {
+                        record.status = SessionState::WaitingApproval;
+                        if let Some(turn_id) = &event.turn_id {
+                            record.active_turn_id = Some(turn_id.clone());
+                        }
                     }
                 }
                 AgentEventKind::TurnCompleted => {
-                    apply_terminal_transition(record, &event.turn_id, SessionState::Completed);
+                    apply_terminal_transition(
+                        record,
+                        &event.turn_id,
+                        is_fresh,
+                        SessionState::Completed,
+                    );
                 }
                 AgentEventKind::TurnFailed => {
-                    apply_terminal_transition(record, &event.turn_id, SessionState::Failed);
+                    apply_terminal_transition(
+                        record,
+                        &event.turn_id,
+                        is_fresh,
+                        SessionState::Failed,
+                    );
                 }
                 AgentEventKind::TurnInterrupted => {
-                    apply_terminal_transition(record, &event.turn_id, SessionState::Interrupted);
+                    apply_terminal_transition(
+                        record,
+                        &event.turn_id,
+                        is_fresh,
+                        SessionState::Interrupted,
+                    );
                 }
             }
         })?;
@@ -322,13 +343,14 @@ async fn handle_connection(
 fn apply_terminal_transition(
     record: &mut SessionRecord,
     event_turn_id: &Option<String>,
+    is_fresh: bool,
     terminal_state: SessionState,
 ) {
-    if let (Some(incoming), Some(active)) =
-        (event_turn_id.as_deref(), record.active_turn_id.as_deref())
-        && incoming != active
-    {
-        return;
+    match (event_turn_id.as_deref(), record.active_turn_id.as_deref()) {
+        (Some(incoming), Some(active)) if incoming != active => return,
+        (Some(_), Some(_)) => {}
+        _ if !is_fresh => return,
+        _ => {}
     }
 
     record.status = terminal_state;
@@ -422,5 +444,37 @@ mod tests {
         assert_eq!(rec.status, SessionState::Running);
         assert_eq!(rec.active_turn_id.as_deref(), Some("turn-B"));
         assert_eq!(rec.cwd, "/new");
+
+        core.record_agent_event(AgentEvent {
+            agent: AgentKind::Codex,
+            session_id: "sess-1".to_owned(),
+            cwd: "/old".to_owned(),
+            kind: AgentEventKind::TurnStarted,
+            turn_id: Some("turn-A".to_owned()),
+            summary: None,
+            tool_name: None,
+            occurred_at_ms: 150,
+        })
+        .expect("stale turn A start must be ignored");
+
+        core.record_agent_event(AgentEvent {
+            agent: AgentKind::Codex,
+            session_id: "sess-1".to_owned(),
+            cwd: "/new".to_owned(),
+            kind: AgentEventKind::TurnCompleted,
+            turn_id: Some("turn-B".to_owned()),
+            summary: Some("done".to_owned()),
+            tool_name: None,
+            occurred_at_ms: 300,
+        })
+        .expect("turn B completion must finalize cleanly");
+
+        let final_rec = store
+            .get_session(&SessionKey::new("laptop", AgentKind::Codex, "sess-1"))
+            .expect("get final")
+            .expect("exists");
+        assert_eq!(final_rec.status, SessionState::Completed);
+        assert_eq!(final_rec.active_turn_id, None);
+        assert_eq!(final_rec.last_completed_turn_id.as_deref(), Some("turn-B"));
     }
 }
