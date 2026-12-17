@@ -21,6 +21,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Handle an agent lifecycle hook event from stdin (fail-open, empty stdout).
+    Hook {
+        /// Coding agent identifier emitting the hook event.
+        #[arg(long)]
+        agent: String,
+    },
     /// Run Codex bidirectional integration PoC verification helpers.
     Poc {
         #[command(subcommand)]
@@ -68,6 +74,22 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Commands::Hook { agent } => {
+            let mut input = String::new();
+            if let Err(err) = io::stdin().read_to_string(&mut input) {
+                eprintln!("dalkie hook: failed to read stdin: {err}");
+                return Ok(());
+            }
+            if !agent.eq_ignore_ascii_case("codex") {
+                eprintln!("dalkie hook: unsupported agent `{agent}`");
+                return Ok(());
+            }
+            if !input.trim().is_empty()
+                && let Err(err) = parse_hook_payload(&input)
+            {
+                eprintln!("dalkie hook: ignoring invalid Codex payload: {err}");
+            }
+        }
         Commands::Poc { action } => match action {
             PocAction::ParseHook => {
                 let mut input = String::new();

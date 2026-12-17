@@ -9,10 +9,13 @@ Bridge local coding agent sessions (starting with Codex CLI) to per-machine Matr
 ## Commands
 
 ```bash
+# Receive a Codex lifecycle hook event on stdin (fail-open, empty stdout, exit 0)
+cargo run -- hook --agent codex < payload.json
+
 # Parse a Codex hook JSON payload from stdin
 cargo run -- poc parse-hook < payload.json
 
-# Print the recommended Codex hooks.json snippet
+# Print the Codex hooks.json configuration (daemon IPC forwarding lands in DAK-270)
 cargo run -- poc hook-config
 
 # Inspect or run a targeted codex queue command
