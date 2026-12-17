@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::{SessionKey, SessionRecord};
+use crate::domain::{SessionKey, SessionRecord, SessionState};
 
 const STORE_SCHEMA_VERSION: u32 = 1;
+const MAX_RETAINED_SESSIONS: usize = 256;
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned by [`SessionStore`] operations.
@@ -50,6 +51,15 @@ pub enum StoreError {
 pub trait SessionStore: Send + Sync {
     /// Inserts or updates a session record while preserving one-to-one Room uniqueness.
     fn upsert_session(&self, record: SessionRecord) -> Result<(), StoreError>;
+
+    /// Atomically loads (or creates from `default`), mutates, validates, and persists a session
+    /// under a single store lock acquisition.
+    fn update_session(
+        &self,
+        key: &SessionKey,
+        default: SessionRecord,
+        mutate: &mut dyn FnMut(&mut SessionRecord),
+    ) -> Result<SessionRecord, StoreError>;
 
     /// Looks up a session record by its composite `(machine_id, agent, session_id)` key.
     fn get_session(&self, key: &SessionKey) -> Result<Option<SessionRecord>, StoreError>;
@@ -235,16 +245,37 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 
 impl SessionStore for JsonSessionStore {
     fn upsert_session(&self, record: SessionRecord) -> Result<(), StoreError> {
-        if record.key.machine_id.trim().is_empty() || record.key.session_id.trim().is_empty() {
+        let key = record.key.clone();
+        self.update_session(&key, record.clone(), &mut |existing| {
+            *existing = record.clone();
+        })?;
+        Ok(())
+    }
+
+    fn update_session(
+        &self,
+        key: &SessionKey,
+        default: SessionRecord,
+        mutate: &mut dyn FnMut(&mut SessionRecord),
+    ) -> Result<SessionRecord, StoreError> {
+        if key.machine_id.trim().is_empty() || key.session_id.trim().is_empty() {
             return Err(StoreError::InvalidInput(
                 "session key machine_id and session_id must not be empty",
             ));
         }
 
         let mut guard = self.state.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let storage_key = record.key.storage_key();
+        let storage_key = key.storage_key();
 
-        if let Some(room_id) = record.room_id.as_deref() {
+        let mut candidate = guard.sessions.get(&storage_key).cloned().unwrap_or(default);
+        mutate(&mut candidate);
+
+        if candidate.key != *key {
+            return Err(StoreError::InvalidInput(
+                "mutated session record key must match target key",
+            ));
+        }
+        if let Some(room_id) = candidate.room_id.as_deref() {
             if room_id.trim().is_empty() {
                 return Err(StoreError::InvalidInput("room_id must not be empty"));
             }
@@ -258,19 +289,15 @@ impl SessionStore for JsonSessionStore {
             }
         }
 
-        let previous = guard.sessions.insert(storage_key.clone(), record);
+        let backup = guard.sessions.clone();
+        guard.sessions.insert(storage_key, candidate.clone());
+        prune_oldest_sessions(&mut guard.sessions, MAX_RETAINED_SESSIONS);
+
         if let Err(err) = self.persist(&guard) {
-            match previous {
-                Some(old) => {
-                    guard.sessions.insert(storage_key, old);
-                }
-                None => {
-                    guard.sessions.remove(&storage_key);
-                }
-            }
+            guard.sessions = backup;
             return Err(err);
         }
-        Ok(())
+        Ok(candidate)
     }
 
     fn get_session(&self, key: &SessionKey) -> Result<Option<SessionRecord>, StoreError> {
@@ -359,6 +386,30 @@ impl SessionStore for JsonSessionStore {
             .processed_events
             .iter()
             .any(|entry| entry.event_id == event_id))
+    }
+}
+
+fn prune_oldest_sessions(sessions: &mut BTreeMap<String, SessionRecord>, limit: usize) {
+    while sessions.len() > limit {
+        let oldest_key = sessions
+            .iter()
+            .min_by_key(|(k, record)| {
+                (
+                    matches!(
+                        record.status,
+                        SessionState::Running | SessionState::WaitingApproval
+                    ),
+                    record.updated_at_ms,
+                    k.as_str(),
+                )
+            })
+            .map(|(k, _)| k.clone());
+        match oldest_key {
+            Some(key) => {
+                sessions.remove(&key);
+            }
+            None => break,
+        }
     }
 }
 
@@ -469,5 +520,55 @@ mod tests {
             JsonSessionStore::open(&path, 10),
             Err(StoreError::Corrupted { .. })
         ));
+    }
+
+    #[test]
+    fn update_session_serializes_concurrent_mutations_atomically() {
+        let dir = tempdir().expect("tempdir");
+        let store = std::sync::Arc::new(
+            JsonSessionStore::open(dir.path().join("state.json"), 10).expect("open store"),
+        );
+        let key = SessionKey::new("laptop", AgentKind::Codex, "sess-concurrent");
+        store
+            .upsert_session(sample_record("laptop", "sess-concurrent", None))
+            .expect("seed");
+
+        let s1 = std::sync::Arc::clone(&store);
+        let k1 = key.clone();
+        let t1 = std::thread::spawn(move || {
+            s1.update_session(
+                &k1,
+                sample_record("laptop", "sess-concurrent", None),
+                &mut |rec| {
+                    rec.room_id = Some("!room-atomic:example.com".to_owned());
+                },
+            )
+            .expect("set room_id");
+        });
+
+        let s2 = std::sync::Arc::clone(&store);
+        let k2 = key.clone();
+        let t2 = std::thread::spawn(move || {
+            s2.update_session(
+                &k2,
+                sample_record("laptop", "sess-concurrent", None),
+                &mut |rec| {
+                    rec.status = SessionState::Completed;
+                    rec.last_completed_turn_id = Some("turn-1".to_owned());
+                },
+            )
+            .expect("mark completed");
+        });
+
+        t1.join().expect("join t1");
+        t2.join().expect("join t2");
+
+        let final_rec = store.get_session(&key).expect("get final").expect("exists");
+        assert_eq!(
+            final_rec.room_id.as_deref(),
+            Some("!room-atomic:example.com")
+        );
+        assert_eq!(final_rec.status, SessionState::Completed);
+        assert_eq!(final_rec.last_completed_turn_id.as_deref(), Some("turn-1"));
     }
 }

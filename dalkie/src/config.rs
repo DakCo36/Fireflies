@@ -133,11 +133,15 @@ impl Config {
         if self.machine_id.trim().is_empty() {
             return Err(ConfigError::Invalid("machine_id must not be empty".into()));
         }
-        if self.socket_path.as_os_str().is_empty() {
-            return Err(ConfigError::Invalid("socket_path must not be empty".into()));
+        if !self.socket_path.is_absolute() {
+            return Err(ConfigError::Invalid(
+                "socket_path must be an absolute path (`~` is not expanded)".into(),
+            ));
         }
-        if self.store_path.as_os_str().is_empty() {
-            return Err(ConfigError::Invalid("store_path must not be empty".into()));
+        if !self.store_path.is_absolute() {
+            return Err(ConfigError::Invalid(
+                "store_path must be an absolute path (`~` is not expanded)".into(),
+            ));
         }
         if self.max_processed_events == 0 {
             return Err(ConfigError::Invalid(
@@ -217,7 +221,9 @@ fn home_dir() -> PathBuf {
     env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 fn detect_machine_id() -> String {
@@ -302,6 +308,17 @@ allowed_users = ["@wonjae:example.com"]
         assert!(matches!(
             Config::from_file(&invalid_utf8_path),
             Err(ConfigError::ReadFailed { .. })
+        ));
+
+        let relative_socket_path = dir.path().join("relative.toml");
+        fs::write(
+            &relative_socket_path,
+            "machine_id = \"pc\"\nsocket_path = \"~/dalkie.sock\"\n",
+        )
+        .expect("write relative socket config");
+        assert!(matches!(
+            Config::from_file(&relative_socket_path),
+            Err(ConfigError::Invalid(_))
         ));
     }
 }

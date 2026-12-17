@@ -9,6 +9,7 @@ use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_STATUS_SESSIONS: usize = 128;
 
 use crate::codex_poc::{CodexHookEvent, parse_hook_payload};
 use crate::config::Config;
@@ -48,12 +49,21 @@ impl DaemonCore {
                 machine_id: self.config.machine_id.clone(),
             },
             IpcRequest::Status => match self.store.list_sessions() {
-                Ok(sessions) => IpcResponse::Status {
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                    machine_id: self.config.machine_id.clone(),
-                    session_count: sessions.len(),
-                    sessions,
-                },
+                Ok(mut sessions) => {
+                    let session_count = sessions.len();
+                    sessions.sort_by(|a, b| {
+                        b.updated_at_ms
+                            .cmp(&a.updated_at_ms)
+                            .then_with(|| a.key.cmp(&b.key))
+                    });
+                    sessions.truncate(MAX_STATUS_SESSIONS);
+                    IpcResponse::Status {
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                        machine_id: self.config.machine_id.clone(),
+                        session_count,
+                        sessions,
+                    }
+                }
                 Err(err) => IpcResponse::Error {
                     message: format!("failed to list sessions: {err}"),
                 },
@@ -106,13 +116,11 @@ impl DaemonCore {
         }
     }
 
-    /// Registers or updates a tracked session record idempotently from an [`AgentEvent`].
+    /// Registers or updates a tracked session record atomically from an [`AgentEvent`].
     pub fn record_agent_event(&self, event: AgentEvent) -> Result<(), StoreError> {
         let key = SessionKey::new(&self.config.machine_id, event.agent, event.session_id);
-        let existing = self.store.get_session(&key)?;
-
-        let mut record = existing.unwrap_or_else(|| SessionRecord {
-            key,
+        let default = SessionRecord {
+            key: key.clone(),
             cwd: event.cwd.clone(),
             room_id: None,
             status: SessionState::Idle,
@@ -120,68 +128,81 @@ impl DaemonCore {
             progress_event_id: None,
             last_completed_turn_id: None,
             updated_at_ms: event.occurred_at_ms,
-        });
+        };
 
-        if !event.cwd.trim().is_empty() {
-            record.cwd = event.cwd;
-        }
-        record.updated_at_ms = event.occurred_at_ms;
+        self.store.update_session(&key, default, &mut |record| {
+            if !event.cwd.trim().is_empty() {
+                record.cwd = event.cwd.clone();
+            }
+            record.updated_at_ms = record.updated_at_ms.max(event.occurred_at_ms);
 
-        match event.kind {
-            AgentEventKind::SessionStart => {
-                if record.status == SessionState::Completed
-                    || record.status == SessionState::Failed
-                    || record.status == SessionState::Interrupted
-                {
+            match event.kind {
+                AgentEventKind::SessionStart => {
+                    if record.status == SessionState::Completed
+                        || record.status == SessionState::Failed
+                        || record.status == SessionState::Interrupted
+                    {
+                        record.status = SessionState::Idle;
+                    }
+                }
+                AgentEventKind::SessionEnd => {
                     record.status = SessionState::Idle;
+                    record.active_turn_id = None;
+                    record.progress_event_id = None;
+                }
+                AgentEventKind::TurnStarted
+                | AgentEventKind::ToolStarted
+                | AgentEventKind::ToolFinished => {
+                    record.status = SessionState::Running;
+                    if let Some(turn_id) = &event.turn_id {
+                        record.active_turn_id = Some(turn_id.clone());
+                    }
+                }
+                AgentEventKind::ApprovalRequested => {
+                    record.status = SessionState::WaitingApproval;
+                    if let Some(turn_id) = &event.turn_id {
+                        record.active_turn_id = Some(turn_id.clone());
+                    }
+                }
+                AgentEventKind::TurnCompleted => {
+                    record.status = SessionState::Completed;
+                    if let Some(turn_id) = event
+                        .turn_id
+                        .clone()
+                        .or_else(|| record.active_turn_id.take())
+                    {
+                        record.last_completed_turn_id = Some(turn_id);
+                    }
+                    record.active_turn_id = None;
+                    record.progress_event_id = None;
+                }
+                AgentEventKind::TurnFailed => {
+                    record.status = SessionState::Failed;
+                    if let Some(turn_id) = event
+                        .turn_id
+                        .clone()
+                        .or_else(|| record.active_turn_id.take())
+                    {
+                        record.last_completed_turn_id = Some(turn_id);
+                    }
+                    record.active_turn_id = None;
+                    record.progress_event_id = None;
+                }
+                AgentEventKind::TurnInterrupted => {
+                    record.status = SessionState::Interrupted;
+                    if let Some(turn_id) = event
+                        .turn_id
+                        .clone()
+                        .or_else(|| record.active_turn_id.take())
+                    {
+                        record.last_completed_turn_id = Some(turn_id);
+                    }
+                    record.active_turn_id = None;
+                    record.progress_event_id = None;
                 }
             }
-            AgentEventKind::SessionEnd => {
-                record.status = SessionState::Idle;
-                record.active_turn_id = None;
-                record.progress_event_id = None;
-            }
-            AgentEventKind::TurnStarted
-            | AgentEventKind::ToolStarted
-            | AgentEventKind::ToolFinished => {
-                record.status = SessionState::Running;
-                if let Some(turn_id) = event.turn_id {
-                    record.active_turn_id = Some(turn_id);
-                }
-            }
-            AgentEventKind::ApprovalRequested => {
-                record.status = SessionState::WaitingApproval;
-                if let Some(turn_id) = event.turn_id {
-                    record.active_turn_id = Some(turn_id);
-                }
-            }
-            AgentEventKind::TurnCompleted => {
-                record.status = SessionState::Completed;
-                if let Some(turn_id) = event.turn_id.or_else(|| record.active_turn_id.take()) {
-                    record.last_completed_turn_id = Some(turn_id);
-                }
-                record.active_turn_id = None;
-                record.progress_event_id = None;
-            }
-            AgentEventKind::TurnFailed => {
-                record.status = SessionState::Failed;
-                if let Some(turn_id) = event.turn_id.or_else(|| record.active_turn_id.take()) {
-                    record.last_completed_turn_id = Some(turn_id);
-                }
-                record.active_turn_id = None;
-                record.progress_event_id = None;
-            }
-            AgentEventKind::TurnInterrupted => {
-                record.status = SessionState::Interrupted;
-                if let Some(turn_id) = event.turn_id.or_else(|| record.active_turn_id.take()) {
-                    record.last_completed_turn_id = Some(turn_id);
-                }
-                record.active_turn_id = None;
-                record.progress_event_id = None;
-            }
-        }
-
-        self.store.upsert_session(record)
+        })?;
+        Ok(())
     }
 }
 
@@ -240,7 +261,18 @@ async fn handle_connection(
     let response = match read_result {
         Ok(Ok(request)) => {
             debug!(?request, "handling local IPC request");
-            core.handle_request(request)
+            let core_for_blocking = Arc::clone(&core);
+            match tokio::task::spawn_blocking(move || core_for_blocking.handle_request(request))
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err) => {
+                    warn!(error = %err, "blocking IPC handler task failed");
+                    IpcResponse::Error {
+                        message: format!("internal daemon error: {err}"),
+                    }
+                }
+            }
         }
         Ok(Err(err)) => {
             warn!(error = %err, "rejected malformed IPC request");
@@ -266,6 +298,17 @@ async fn handle_connection(
     .await
     {
         Ok(Ok(())) => {}
+        Ok(Err(IpcError::FrameTooLarge)) => {
+            warn!("IPC response exceeded frame limit; returning error frame");
+            let fallback = IpcResponse::Error {
+                message: "daemon response exceeded maximum IPC frame size".to_owned(),
+            };
+            let _ = timeout(
+                IPC_CONNECTION_IO_TIMEOUT,
+                write_frame(&mut stream, &fallback, socket_path),
+            )
+            .await;
+        }
         Ok(Err(err)) => warn!(error = %err, "failed to write IPC response"),
         Err(_) => warn!("timed out writing local IPC response"),
     }
