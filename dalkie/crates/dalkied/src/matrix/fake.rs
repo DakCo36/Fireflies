@@ -32,10 +32,12 @@ pub struct FakeMessage {
 struct FakeState {
     spaces: HashMap<String, String>,
     rooms: Vec<FakeRoom>,
+    space_links: Vec<(String, String)>,
     typing_history: Vec<(String, bool)>,
     messages: Vec<FakeMessage>,
     verified_devices: HashSet<(String, String)>,
     disconnected: bool,
+    fail_space_link: bool,
 }
 
 /// Thread-safe in-memory [`Messenger`] double for offline verification and tests.
@@ -58,6 +60,20 @@ impl FakeMessenger {
     /// Simulates a disconnected Matrix server so all calls return [`MessengerError::Disconnected`].
     pub fn set_disconnected(&self, disconnected: bool) {
         self.state.lock().expect("lock fake state").disconnected = disconnected;
+    }
+
+    /// Simulates failures when sending `m.space.child` room-to-space links.
+    pub fn set_fail_space_link(&self, fail: bool) {
+        self.state.lock().expect("lock fake state").fail_space_link = fail;
+    }
+
+    /// Returns all recorded `(space_id, room_id)` links emitted via [`Messenger::link_room_to_space`].
+    pub fn space_links(&self) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .expect("lock fake state")
+            .space_links
+            .clone()
     }
 
     /// Marks `(user_id, device_id)` as verified in the simulated E2EE trust store.
@@ -155,6 +171,31 @@ impl Messenger for FakeMessenger {
                 invited_users: self.allowed_users.clone(),
             });
             Ok(room_id)
+        })
+    }
+
+    fn link_room_to_space<'a>(
+        &'a self,
+        space_id: &'a str,
+        room_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), MessengerError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| MessengerError::OperationFailed("fake state lock poisoned".into()))?;
+            if guard.disconnected {
+                return Err(MessengerError::Disconnected("simulated offline".into()));
+            }
+            if guard.fail_space_link {
+                return Err(MessengerError::OperationFailed(
+                    "simulated m.space.child failure".into(),
+                ));
+            }
+            guard
+                .space_links
+                .push((space_id.to_owned(), room_id.to_owned()));
+            Ok(())
         })
     }
 

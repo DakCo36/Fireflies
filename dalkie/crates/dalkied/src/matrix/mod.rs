@@ -29,7 +29,6 @@ use matrix_sdk::{Client, SessionMeta, SessionTokens};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
-use tracing::warn;
 
 use crate::store::{SessionStore, StoreError};
 
@@ -282,24 +281,34 @@ impl RoomProvisioner {
         }
     }
 
-    /// Ensures the machine Space and private session Room exist and are persisted atomically.
+    /// Ensures the machine Space, private session Room, and `m.space.child` link all exist
+    /// and are persisted atomically.
     ///
     /// Serializes concurrent calls so two rapid events for the same new session never create
-    /// duplicate Matrix Rooms, and offloads blocking store I/O off async worker threads.
+    /// duplicate Matrix Rooms. If creating the Room succeeds but linking `m.space.child` fails,
+    /// the Room ID stays persisted with `space_linked = false` so the next call retries linking
+    /// the existing Room without creating a duplicate.
     pub async fn ensure_room_for_session(
         &self,
         key: &SessionKey,
         cwd: &str,
         now_ms: u64,
     ) -> Result<String, MatrixError> {
-        if let Some(room_id) = self.lookup_existing_room(key).await? {
+        if let Some(existing) = self.lookup_existing_session(key).await?
+            && let Some(room_id) = existing.room_id
+            && existing.space_linked
+        {
             return Ok(room_id);
         }
 
         let _guard = self.provision_lock.lock().await;
 
-        if let Some(room_id) = self.lookup_existing_room(key).await? {
-            return Ok(room_id);
+        let existing = self.lookup_existing_session(key).await?;
+        if let Some(ref record) = existing
+            && let Some(ref room_id) = record.room_id
+            && record.space_linked
+        {
+            return Ok(room_id.clone());
         }
 
         let space_id = match self.lookup_machine_space(&key.machine_id).await? {
@@ -318,20 +327,44 @@ impl RoomProvisioner {
             }
         };
 
-        let room_id = self
-            .messenger
-            .ensure_session_room(&space_id, key, cwd)
+        let room_id = match existing.and_then(|rec| rec.room_id) {
+            Some(existing_room_id) => existing_room_id,
+            None => {
+                let created_room = self
+                    .messenger
+                    .ensure_session_room(&space_id, key, cwd)
+                    .await?;
+                self.persist_room_binding(key, cwd, &created_room, false, now_ms)
+                    .await?
+            }
+        };
+
+        self.messenger
+            .link_room_to_space(&space_id, &room_id)
             .await?;
 
+        self.persist_room_binding(key, cwd, &room_id, true, now_ms)
+            .await
+    }
+
+    async fn persist_room_binding(
+        &self,
+        key: &SessionKey,
+        cwd: &str,
+        room_id: &str,
+        space_linked: bool,
+        now_ms: u64,
+    ) -> Result<String, MatrixError> {
         let store = Arc::clone(&self.store);
         let key_clone = key.clone();
         let cwd_owned = cwd.to_owned();
-        let room_clone = room_id.clone();
+        let room_clone = room_id.to_owned();
         let persisted_room = tokio::task::spawn_blocking(move || {
             let default = SessionRecord {
                 key: key_clone.clone(),
                 cwd: cwd_owned.clone(),
                 room_id: Some(room_clone.clone()),
+                space_linked,
                 status: SessionState::Idle,
                 active_turn_id: None,
                 progress_event_id: None,
@@ -345,21 +378,27 @@ impl RoomProvisioner {
                 if record.room_id.is_none() {
                     record.room_id = Some(room_clone.clone());
                 }
+                if space_linked && record.room_id.as_deref() == Some(room_clone.as_str()) {
+                    record.space_linked = true;
+                }
             })
         })
         .await
         .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
 
-        Ok(persisted_room.room_id.unwrap_or(room_id))
+        Ok(persisted_room.room_id.unwrap_or_else(|| room_id.to_owned()))
     }
 
-    async fn lookup_existing_room(&self, key: &SessionKey) -> Result<Option<String>, MatrixError> {
+    async fn lookup_existing_session(
+        &self,
+        key: &SessionKey,
+    ) -> Result<Option<SessionRecord>, MatrixError> {
         let store = Arc::clone(&self.store);
         let key = key.clone();
-        let existing = tokio::task::spawn_blocking(move || store.get_session(&key))
+        tokio::task::spawn_blocking(move || store.get_session(&key))
             .await
-            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
-        Ok(existing.and_then(|rec| rec.room_id))
+            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))?
+            .map_err(MatrixError::from)
     }
 
     async fn lookup_machine_space(&self, machine_id: &str) -> Result<Option<String>, MatrixError> {
@@ -540,7 +579,7 @@ impl Messenger for MatrixMessenger {
 
     fn ensure_session_room<'a>(
         &'a self,
-        space_id: &'a str,
+        _space_id: &'a str,
         key: &'a SessionKey,
         cwd: &'a str,
     ) -> BoxFuture<'a, Result<String, MessengerError>> {
@@ -548,8 +587,8 @@ impl Messenger for MatrixMessenger {
             let mut request = CreateRoomRequest::new();
             request.name = Some(session_room_name(key, cwd));
             request.topic = Some(format!(
-                "machine={} agent={} session={} cwd={}",
-                key.machine_id, key.agent, key.session_id, cwd
+                "machine={} agent={} session={}",
+                key.machine_id, key.agent, key.session_id
             ));
             request.preset = Some(RoomPreset::TrustedPrivateChat);
             request.invite = self.allowed_users.clone();
@@ -565,30 +604,42 @@ impl Messenger for MatrixMessenger {
                 .create_room(request)
                 .await
                 .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
-            let child_room_id = room.room_id().to_owned();
+            Ok(room.room_id().to_string())
+        })
+    }
 
-            if let Ok(parsed_space_id) = RoomId::parse(space_id)
-                && let Some(space_room) = self.client.get_room(&parsed_space_id)
-                && let Some(server_name) = self
-                    .client
-                    .user_id()
-                    .map(|uid| uid.server_name().to_owned())
-            {
-                let child_content = SpaceChildEventContent::new(vec![server_name]);
-                if let Err(err) = space_room
-                    .send_state_event_for_key(&child_room_id, child_content)
-                    .await
-                {
-                    warn!(
-                        space_id,
-                        room_id = %child_room_id,
-                        error = %err,
-                        "created session room but failed to link m.space.child event"
-                    );
-                }
-            }
-
-            Ok(child_room_id.to_string())
+    fn link_room_to_space<'a>(
+        &'a self,
+        space_id: &'a str,
+        room_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), MessengerError>> {
+        Box::pin(async move {
+            let parsed_space_id = RoomId::parse(space_id)
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            let parsed_room_id = RoomId::parse(room_id)
+                .map_err(|err| MessengerError::OperationFailed(err.to_string()))?;
+            let space_room = self.client.get_room(&parsed_space_id).ok_or_else(|| {
+                MessengerError::OperationFailed(format!("space room not found locally: {space_id}"))
+            })?;
+            let server_name = self
+                .client
+                .user_id()
+                .map(|uid| uid.server_name().to_owned())
+                .ok_or_else(|| {
+                    MessengerError::OperationFailed(
+                        "Matrix client has no logged-in user_id for m.space.child".to_owned(),
+                    )
+                })?;
+            let child_content = SpaceChildEventContent::new(vec![server_name]);
+            space_room
+                .send_state_event_for_key(&parsed_room_id, child_content)
+                .await
+                .map_err(|err| {
+                    MessengerError::OperationFailed(format!(
+                        "failed to send m.space.child for `{room_id}` in `{space_id}`: {err}"
+                    ))
+                })?;
+            Ok(())
         })
     }
 

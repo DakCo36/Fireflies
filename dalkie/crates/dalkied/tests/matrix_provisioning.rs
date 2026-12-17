@@ -140,3 +140,48 @@ async fn serializes_concurrent_room_provisioning_for_same_session() {
     assert_eq!(messenger.spaces().len(), 1);
     assert_eq!(messenger.rooms().len(), 1);
 }
+
+#[tokio::test]
+async fn retries_space_link_without_creating_duplicate_room_after_link_failure() {
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(JsonSessionStore::open(dir.path().join("state.json"), 64).expect("store"));
+    let messenger = Arc::new(FakeMessenger::new(vec!["@wonjae:example.com".to_owned()]));
+    let provisioner = RoomProvisioner::new(Arc::clone(&store) as _, Arc::clone(&messenger) as _);
+    let key = SessionKey::new("laptop", AgentKind::Codex, "retry-link-sess");
+
+    messenger.set_fail_space_link(true);
+    assert!(
+        provisioner
+            .ensure_room_for_session(&key, "/tmp/repo", 10)
+            .await
+            .is_err(),
+        "provisioning must fail when m.space.child link fails"
+    );
+    assert_eq!(messenger.rooms().len(), 1);
+    let pending = store
+        .get_session(&key)
+        .expect("get pending")
+        .expect("session persisted");
+    assert!(pending.room_id.is_some());
+    assert!(!pending.space_linked);
+
+    messenger.set_fail_space_link(false);
+    let room_id = provisioner
+        .ensure_room_for_session(&key, "/tmp/repo", 20)
+        .await
+        .expect("retry links existing room");
+    assert_eq!(Some(room_id.as_str()), pending.room_id.as_deref());
+    assert_eq!(
+        messenger.rooms().len(),
+        1,
+        "retry must reuse the existing Room instead of creating a duplicate"
+    );
+    assert_eq!(messenger.space_links().len(), 1);
+
+    let cached_room = provisioner
+        .ensure_room_for_session(&key, "/tmp/repo", 30)
+        .await
+        .expect("subsequent call uses cached linked room");
+    assert_eq!(cached_room, room_id);
+    assert_eq!(messenger.space_links().len(), 1);
+}

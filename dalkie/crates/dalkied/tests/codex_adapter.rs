@@ -65,6 +65,7 @@ fn discovers_offline_codex_sessions_and_reconciles_without_clobbering_room_id() 
             key: SessionKey::new("laptop", AgentKind::Codex, existing_id),
             cwd: String::new(),
             room_id: Some("!room-existing:example.com".to_owned()),
+            space_linked: true,
             status: SessionState::Running,
             active_turn_id: Some("turn-7".to_owned()),
             progress_event_id: None,
