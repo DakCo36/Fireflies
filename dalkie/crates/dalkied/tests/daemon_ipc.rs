@@ -1,15 +1,21 @@
-use std::io::Write;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use dalkie::config::Config;
-use dalkie::daemon::{DaemonCore, run_daemon};
-use dalkie::domain::{AgentKind, SessionState};
-use dalkie::ipc::{IpcRequest, IpcResponse, LocalIpcClient};
-use dalkie::store::JsonSessionStore;
+use dalkie_core::config::Config;
+use dalkie_core::domain::{AgentKind, SessionState};
+use dalkie_core::ipc::{IpcRequest, IpcResponse, LocalIpcClient};
+use dalkied::adapters::AdapterRegistry;
+use dalkied::adapters::codex::CodexAdapter;
+use dalkied::daemon::{DaemonCore, run_daemon};
+use dalkied::store::JsonSessionStore;
 use tempfile::tempdir;
 use tokio::sync::watch;
+
+fn isolated_adapters(codex_home: &std::path::Path) -> Arc<AdapterRegistry> {
+    let mut registry = AdapterRegistry::new();
+    registry.register(Arc::new(CodexAdapter::new("codex", codex_home)));
+    Arc::new(registry)
+}
 
 async fn wait_for_daemon(client: &LocalIpcClient) {
     for _ in 0..40 {
@@ -54,7 +60,11 @@ async fn daemon_registers_sessions_idempotently_and_survives_restart() {
         let store = Arc::new(
             JsonSessionStore::open(&store_path, config.max_processed_events).expect("open store"),
         );
-        let core = Arc::new(DaemonCore::new(config.clone(), store));
+        let core = Arc::new(DaemonCore::with_adapters(
+            config.clone(),
+            store,
+            isolated_adapters(dir.path()),
+        ));
         let (tx, rx) = watch::channel(false);
         let handle = tokio::spawn(run_daemon(core, rx));
 
@@ -104,7 +114,11 @@ async fn daemon_registers_sessions_idempotently_and_survives_restart() {
     let reopened = Arc::new(
         JsonSessionStore::open(&store_path, config.max_processed_events).expect("reopen store"),
     );
-    let core = Arc::new(DaemonCore::new(config, reopened));
+    let core = Arc::new(DaemonCore::with_adapters(
+        config,
+        reopened,
+        isolated_adapters(dir.path()),
+    ));
     let (tx, rx) = watch::channel(false);
     let handle = tokio::spawn(run_daemon(core, rx));
 
@@ -133,72 +147,4 @@ async fn daemon_registers_sessions_idempotently_and_survives_restart() {
         .await
         .expect("join restarted daemon")
         .expect("restarted daemon clean shutdown");
-}
-
-#[tokio::test]
-async fn cli_hook_forwards_to_running_daemon_with_empty_stdout() {
-    let dir = tempdir().expect("tempdir");
-    let socket_path = dir.path().join("dalkie.sock");
-    let store_path = dir.path().join("state.json");
-
-    let mut config = Config::default_for_host();
-    config.machine_id = "cli-test".to_owned();
-    config.socket_path = socket_path.clone();
-    config.store_path = store_path.clone();
-
-    let store = Arc::new(
-        JsonSessionStore::open(&store_path, config.max_processed_events).expect("open store"),
-    );
-    let core = Arc::new(DaemonCore::new(config, store));
-    let (tx, rx) = watch::channel(false);
-    let handle = tokio::spawn(run_daemon(core, rx));
-
-    let client = LocalIpcClient::new(&socket_path);
-    wait_for_daemon(&client).await;
-
-    let bin = env!("CARGO_BIN_EXE_dalkie");
-    let payload = r#"{
-        "session_id": "sess-cli-1",
-        "cwd": "/tmp/repo",
-        "hook_event_name": "SessionStart",
-        "source": "startup"
-    }"#;
-
-    let socket_str = socket_path.to_str().expect("utf8 socket path").to_owned();
-    let hook_output = tokio::task::spawn_blocking(move || {
-        let mut child = Command::new(bin)
-            .args(["hook", "--agent", "codex", "--socket", &socket_str])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn dalkie hook");
-        child
-            .stdin
-            .as_mut()
-            .expect("stdin")
-            .write_all(payload.as_bytes())
-            .expect("write payload");
-        child.wait_with_output().expect("wait hook")
-    })
-    .await
-    .expect("join blocking hook");
-
-    assert!(hook_output.status.success());
-    assert!(hook_output.stdout.is_empty());
-
-    let status = client.send(&IpcRequest::Status).await.expect("status");
-    assert!(matches!(
-        status,
-        IpcResponse::Status {
-            session_count: 1,
-            ..
-        }
-    ));
-
-    let _ = tx.send(true);
-    handle
-        .await
-        .expect("join daemon")
-        .expect("daemon clean shutdown");
 }

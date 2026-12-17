@@ -1,27 +1,23 @@
-//! CLI entry point for Dalkie.
+//! Lightweight CLI and hook forwarder binary (`dalkie`).
 
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use dalkie::codex_poc::{
+use dalkie_core::codex_hooks::{default_codex_home, install_hooks_file, merge_dalkie_hooks};
+use dalkie_core::codex_poc::{
     QueueRequest, execute_queue, parse_hook_payload, render_hooks_config, shell_escape,
 };
-use dalkie::config::Config;
-use dalkie::daemon::{DaemonCore, run_daemon};
-use dalkie::domain::AgentKind;
-use dalkie::ipc::{IpcRequest, IpcResponse, LocalIpcClient};
-use dalkie::store::JsonSessionStore;
-use tokio::sync::watch;
-use tracing_subscriber::EnvFilter;
+use dalkie_core::config::Config;
+use dalkie_core::domain::AgentKind;
+use dalkie_core::ipc::{IpcRequest, IpcResponse, LocalIpcClient, MAX_IPC_FRAME_BYTES};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "dalkie",
     version,
-    about = "Bridge local coding agent sessions to Matrix"
+    about = "Lightweight CLI and hook forwarder for Dalkie (`dalkied`)"
 )]
 struct Cli {
     /// Path to a TOML configuration file (overrides `DALKIE_CONFIG` and default path).
@@ -34,31 +30,46 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the long-lived local Dalkie daemon.
-    Daemon {
-        /// Override the Unix domain socket path from config.
-        #[arg(long)]
-        socket: Option<PathBuf>,
-    },
     /// Handle an agent lifecycle hook event from stdin (fail-open, empty stdout).
     Hook {
         /// Coding agent identifier emitting the hook event.
         #[arg(long)]
         agent: String,
-        /// Override the daemon Unix domain socket path.
+        /// Override the `dalkied` Unix domain socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Query status and tracked sessions from the running local daemon.
+    /// Query status and tracked sessions from the running `dalkied` daemon.
     Status {
-        /// Override the daemon Unix domain socket path.
+        /// Override the `dalkied` Unix domain socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
+    },
+    /// Manage Codex CLI integration (hook installation).
+    Codex {
+        #[command(subcommand)]
+        action: CodexAction,
     },
     /// Run Codex bidirectional integration PoC verification helpers.
     Poc {
         #[command(subcommand)]
         action: PocAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CodexAction {
+    /// Merge Dalkie lifecycle hooks into `$CODEX_HOME/hooks.json` without removing user hooks.
+    InstallHooks {
+        /// Override `$CODEX_HOME` directory.
+        #[arg(long)]
+        codex_home: Option<PathBuf>,
+        /// Path or command name of the `dalkie` binary invoked by Codex hooks.
+        #[arg(long, default_value = "dalkie")]
+        binary: String,
+        /// Print the merged hooks.json without writing to disk.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -89,7 +100,7 @@ enum PocAction {
     },
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
@@ -103,27 +114,6 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
-        Commands::Daemon { socket } => {
-            init_tracing();
-            let mut config = Config::load(cli.config.as_deref())?;
-            if let Some(socket_override) = socket {
-                config.socket_path = socket_override;
-                config.validate()?;
-            }
-            let store = Arc::new(JsonSessionStore::open(
-                &config.store_path,
-                config.max_processed_events,
-            )?);
-            let core = Arc::new(DaemonCore::new(config, store));
-            let (tx, rx) = watch::channel(false);
-            let shutdown_task = tokio::spawn(async move {
-                wait_for_shutdown_signal().await;
-                let _ = tx.send(true);
-            });
-            let result = run_daemon(core, rx).await;
-            shutdown_task.abort();
-            result?;
-        }
         Commands::Hook { agent, socket } => {
             handle_hook(cli.config.as_deref(), socket, &agent).await;
         }
@@ -138,7 +128,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     sessions,
                 }) => {
                     println!(
-                        "dalkie {version} running (machine_id={machine_id}, sessions={session_count})"
+                        "dalkied {version} running (machine_id={machine_id}, sessions={session_count})"
                     );
                     for session in sessions {
                         println!(
@@ -159,13 +149,35 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(err) => {
                     return Err(format!(
-                        "daemon not reachable at `{}`: {err}",
+                        "dalkied not reachable at `{}`: {err}",
                         socket_path.display()
                     )
                     .into());
                 }
             }
         }
+        Commands::Codex { action } => match action {
+            CodexAction::InstallHooks {
+                codex_home,
+                binary,
+                dry_run,
+            } => {
+                let target_home = codex_home.unwrap_or_else(default_codex_home);
+                if dry_run {
+                    let hooks_path = target_home.join("hooks.json");
+                    let existing = if hooks_path.exists() {
+                        serde_json::from_str(&std::fs::read_to_string(&hooks_path)?)?
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    let merged = merge_dalkie_hooks(existing, &binary)?;
+                    println!("{}", serde_json::to_string_pretty(&merged)?);
+                } else {
+                    let path = install_hooks_file(&target_home, &binary)?;
+                    println!("installed Dalkie Codex hooks at {}", path.display());
+                }
+            }
+        },
         Commands::Poc { action } => match action {
             PocAction::ParseHook => {
                 let mut input = String::new();
@@ -206,8 +218,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
 async fn handle_hook(config_path: Option<&std::path::Path>, socket: Option<PathBuf>, agent: &str) {
     let mut input = String::new();
-    if let Err(err) = io::stdin().read_to_string(&mut input) {
+    let max_bytes = (MAX_IPC_FRAME_BYTES as u64).saturating_add(1);
+    if let Err(err) = io::stdin().take(max_bytes).read_to_string(&mut input) {
         eprintln!("dalkie hook: failed to read stdin: {err}");
+        return;
+    }
+    if input.len() > MAX_IPC_FRAME_BYTES {
+        eprintln!(
+            "dalkie hook: payload exceeded maximum IPC frame size ({MAX_IPC_FRAME_BYTES} bytes)"
+        );
         return;
     }
     let Ok(parsed_agent) = agent.parse::<AgentKind>() else {
@@ -253,40 +272,4 @@ fn resolve_socket_path(
     }
     let config = Config::load(config_path)?;
     Ok(config.socket_path)
-}
-
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .try_init();
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = match signal(SignalKind::terminate()) {
-            Ok(stream) => Some(stream),
-            Err(err) => {
-                eprintln!("dalkie daemon: failed to register SIGTERM handler: {err}");
-                None
-            }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(stream) = sigterm.as_mut() {
-                    stream.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::domain::{SessionKey, SessionRecord, SessionState};
+use dalkie_core::domain::{SessionKey, SessionRecord, SessionState};
 
 const STORE_SCHEMA_VERSION: u32 = 1;
 const MAX_RETAINED_SESSIONS: usize = 256;
@@ -491,7 +491,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::domain::{AgentKind, SessionState};
+    use dalkie_core::domain::{AgentKind, SessionState};
 
     fn sample_record(machine: &str, session: &str, room: Option<&str>) -> SessionRecord {
         SessionRecord {

@@ -2,17 +2,24 @@
 
 Bridge local coding agent sessions (starting with Codex CLI) to per-machine Matrix Spaces and per-session private E2EE Rooms.
 
+## Workspace Architecture
+
+- `crates/dalkie-core`: Shared domain models, TOML config loader, Unix domain socket IPC protocol, boundary traits (`AgentAdapter`, `Messenger`), and Codex hook/config helpers.
+- `crates/dalkie`: Lightweight CLI and hook forwarder binary (`dalkie`) — no Matrix SDK or SQLite dependencies so Codex hooks start fast and fail open.
+- `crates/dalkied`: Resident local daemon binary (`dalkied`) — owns the single-writer session store, agent adapters (`CodexAdapter`), and Matrix E2EE integration.
+
 ## Status
 
-- `DAK-268`: Codex bidirectional integration PoC and Rust CLI bootstrap. See [docs/codex-integration-poc.md](./docs/codex-integration-poc.md).
-- `DAK-270`: Local daemon core, TOML configuration, Unix domain socket IPC, and single-writer JSON atomic `SessionStore`.
+- `DAK-268`: Codex bidirectional integration PoC. See [docs/codex-integration-poc.md](./docs/codex-integration-poc.md).
+- `DAK-270`: Daemon core, TOML configuration, Unix domain socket IPC, and single-writer atomic JSON `SessionStore`.
+- `DAK-271`: 3-crate `dalkie` / `dalkied` workspace split, `AdapterRegistry`, `CodexAdapter` (hook parsing, `codex queue --resume` delivery, startup offline-session reconciliation), and `dalkie codex install-hooks`.
 
 ## Configuration (`~/.config/dalkie/config.toml`)
 
 ```toml
 machine_id = "macbook-pro"
-# socket_path = "/path/to/dalkie.sock"
-# store_path = "/path/to/state.json"
+# socket_path = "/abs/path/to/dalkie.sock"
+# store_path = "/abs/path/to/state.json"
 max_processed_events = 4096
 stale_request_ttl_secs = 300
 
@@ -25,25 +32,23 @@ allowed_users = ["@you:example.com"]
 ## Commands
 
 ```bash
-# Start the local Dalkie daemon
-cargo run -- daemon
+# Start the resident local daemon
+cargo run -p dalkied
 
 # Query daemon liveness and tracked sessions
-cargo run -- status
+cargo run -p dalkie -- status
+
+# Install Dalkie hooks into $CODEX_HOME/hooks.json (non-destructive merge)
+cargo run -p dalkie -- codex install-hooks --dry-run
 
 # Forward a Codex lifecycle hook event from stdin (fail-open, empty stdout, exit 0)
-cargo run -- hook --agent codex < payload.json
-
-# PoC helpers
-cargo run -- poc parse-hook < payload.json
-cargo run -- poc hook-config
-cargo run -- poc queue-check --thread <SESSION_UUID> --message "re-run failed tests" --dry-run
+cargo run -p dalkie -- hook --agent codex < payload.json
 ```
 
 ## Verification
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
