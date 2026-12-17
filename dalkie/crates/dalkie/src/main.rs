@@ -3,6 +3,7 @@
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use dalkie_core::codex_hooks::{default_codex_home, install_hooks_file, merge_dalkie_hooks};
@@ -217,6 +218,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn handle_hook(config_path: Option<&std::path::Path>, socket: Option<PathBuf>, agent: &str) {
+    let occurred_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
     let mut input = String::new();
     let max_bytes = (MAX_IPC_FRAME_BYTES as u64).saturating_add(1);
     if let Err(err) = io::stdin().take(max_bytes).read_to_string(&mut input) {
@@ -248,6 +253,7 @@ async fn handle_hook(config_path: Option<&std::path::Path>, socket: Option<PathB
     let request = IpcRequest::HookEvent {
         agent: parsed_agent,
         raw_payload: input,
+        occurred_at_ms: Some(occurred_at_ms),
     };
     match client.send(&request).await {
         Ok(IpcResponse::Accepted) => {}

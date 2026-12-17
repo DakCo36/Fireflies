@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 
-use crate::domain::{AgentEvent, AgentKind, SessionRecord};
+use crate::domain::{AgentEvent, AgentKind, SessionStatusSummary};
 
 /// Upper bound on a single newline-delimited JSON IPC frame (256 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
@@ -31,6 +31,9 @@ pub enum IpcRequest {
     HookEvent {
         agent: AgentKind,
         raw_payload: String,
+        /// Optional hook-invocation timestamp in Unix epoch milliseconds captured by the CLI.
+        #[serde(default)]
+        occurred_at_ms: Option<u64>,
     },
     /// Forward an already-normalized lifecycle event.
     NormalizedEvent(AgentEvent),
@@ -47,7 +50,7 @@ pub enum IpcResponse {
         version: String,
         machine_id: String,
         session_count: usize,
-        sessions: Vec<SessionRecord>,
+        sessions: Vec<SessionStatusSummary>,
     },
     /// Event was accepted by the daemon.
     Accepted,

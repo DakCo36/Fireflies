@@ -105,15 +105,21 @@ pub enum SessionState {
 /// Persisted terminal alert awaiting confirmed Matrix delivery (`DAK-273`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingTerminalAlert {
-    /// Stable per-turn deduplication token (explicit `turn_id` or `gen:<turn_generation>`).
+    /// Stable per-turn deduplication key (`explicit:<id>` or `generated:<gen>`).
     pub turn_token: String,
+    /// Displayable agent turn identifier when the turn carried an explicit `turn_id`.
+    #[serde(default)]
+    pub explicit_turn_id: Option<String>,
+    /// Turn generation that produced this terminal alert.
+    #[serde(default)]
+    pub turn_generation: u64,
     /// Stable Matrix transaction ID persisted before the first send attempt for idempotent retries.
     pub txn_id: String,
     /// Terminal session state (`Completed`, `Failed`, or `Interrupted`).
     pub state: SessionState,
     /// Working directory snapshot captured when the turn terminated.
     pub cwd: String,
-    /// Optional final summary captured from the terminal event.
+    /// Optional final summary captured from the terminal event (bounded for Matrix event limits).
     #[serde(default)]
     pub summary: Option<String>,
     /// Progress message event ID captured and cleared atomically on turn termination.
@@ -122,6 +128,59 @@ pub struct PendingTerminalAlert {
     /// Optional tool name carried by the terminal event.
     #[serde(default)]
     pub tool_name: Option<String>,
+    /// Number of permanent (non-disconnect) send failures observed for this alert.
+    #[serde(default)]
+    pub permanent_failures: u32,
+}
+
+/// Lightweight projection of [`SessionRecord`] returned in [`crate::ipc::IpcResponse::Status`],
+/// omitting persisted outbox alert payloads and replay history to keep IPC frames bounded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatusSummary {
+    /// Composite identifier `(machine_id, agent, session_id)`.
+    pub key: SessionKey,
+    /// Working directory of the session.
+    pub cwd: String,
+    /// Associated Matrix private Room ID, once provisioned.
+    #[serde(default)]
+    pub room_id: Option<String>,
+    /// Whether `room_id` has been linked to its machine Matrix Space via `m.space.child`.
+    #[serde(default)]
+    pub space_linked: bool,
+    /// Current lifecycle state of the session.
+    #[serde(default)]
+    pub status: SessionState,
+    /// Currently active turn identifier, if a turn is in progress.
+    #[serde(default)]
+    pub active_turn_id: Option<String>,
+    /// Most recently finalized turn identifier.
+    #[serde(default)]
+    pub last_completed_turn_id: Option<String>,
+    /// Number of queued terminal alerts awaiting Matrix delivery.
+    #[serde(default)]
+    pub pending_alert_count: usize,
+    /// Last update timestamp in Unix epoch milliseconds.
+    pub updated_at_ms: u64,
+}
+
+impl From<&SessionRecord> for SessionStatusSummary {
+    fn from(record: &SessionRecord) -> Self {
+        Self {
+            key: record.key.clone(),
+            cwd: record.cwd.clone(),
+            room_id: record.room_id.clone(),
+            space_linked: record.space_linked,
+            status: record.status,
+            active_turn_id: if record.active_turn_explicit {
+                record.active_turn_id.clone()
+            } else {
+                None
+            },
+            last_completed_turn_id: record.last_completed_turn_id.clone(),
+            pending_alert_count: record.pending_terminal_alerts.len(),
+            updated_at_ms: record.updated_at_ms,
+        }
+    }
 }
 
 /// Persisted state and Matrix Room association for a single coding agent session.
@@ -143,9 +202,18 @@ pub struct SessionRecord {
     /// Currently active turn identifier, if a turn is in progress.
     #[serde(default)]
     pub active_turn_id: Option<String>,
+    /// Whether `active_turn_id` came explicitly from the agent (vs. locally generated for ID-less turns).
+    #[serde(default)]
+    pub active_turn_explicit: bool,
+    /// Timestamp (Unix ms) when the currently active turn began.
+    #[serde(default)]
+    pub active_turn_started_at_ms: u64,
     /// Monotonically increasing local turn generation distinguishing turns with or without IDs.
     #[serde(default)]
     pub turn_generation: u64,
+    /// Monotonically increasing per-session revision incremented on every accepted event.
+    #[serde(default)]
+    pub event_revision: u64,
     /// Matrix event ID of the single progress message updated during a long turn.
     #[serde(default)]
     pub progress_event_id: Option<String>,

@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dalkie_core::config::Config;
 use dalkie_core::domain::{
     AgentEvent, AgentEventKind, AgentKind, PendingTerminalAlert, SessionKey, SessionRecord,
-    SessionState,
+    SessionState, SessionStatusSummary,
 };
 use dalkie_core::ipc::{
     IpcError, IpcRequest, IpcResponse, LocalIpcServer, MAX_IPC_FRAME_BYTES, read_frame, write_frame,
@@ -14,18 +14,21 @@ use dalkie_core::ipc::{
 use dalkie_core::ports::Messenger;
 use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, watch};
-use tokio::time::timeout;
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use tracing::{debug, info, warn};
 
 use crate::adapters::AdapterRegistry;
 use crate::matrix::{MatrixError, RoomProvisioner};
-use crate::notifications::{NotificationCoordinator, NotificationOutcome, RecordedEventTransition};
+use crate::notifications::{
+    NotificationCoordinator, NotificationOutcome, RecordedEventTransition,
+    truncate_terminal_summary,
+};
 use crate::store::{SessionStore, StoreError};
 
 const IPC_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_STATUS_SESSIONS: usize = 128;
 const MAX_CONCURRENT_BLOCKING_IPC: usize = 16;
-const MAX_PENDING_TERMINAL_ALERTS: usize = 32;
+const PENDING_ALERT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Core request processor coordinating session registration, adapter dispatch, and status queries.
 pub struct DaemonCore {
@@ -114,7 +117,10 @@ impl DaemonCore {
                     space_linked: false,
                     status: item.status,
                     active_turn_id: None,
+                    active_turn_explicit: false,
+                    active_turn_started_at_ms: 0,
                     turn_generation: 0,
+                    event_revision: 0,
                     progress_event_id: None,
                     last_completed_turn_id: None,
                     last_notified_turn_id: None,
@@ -161,34 +167,43 @@ impl DaemonCore {
                             .then_with(|| a.key.cmp(&b.key))
                     });
                     sessions.truncate(MAX_STATUS_SESSIONS);
+                    let summaries: Vec<SessionStatusSummary> =
+                        sessions.iter().map(SessionStatusSummary::from).collect();
                     fit_status_response(
                         env!("CARGO_PKG_VERSION").to_owned(),
                         self.config.machine_id.clone(),
                         session_count,
-                        sessions,
+                        summaries,
                     )
                 }
                 Err(err) => IpcResponse::Error {
                     message: format!("failed to list sessions: {err}"),
                 },
             },
-            IpcRequest::HookEvent { agent, raw_payload } => {
-                match self.parse_raw_hook(agent, &raw_payload) {
-                    Ok(event) => self.apply_event(event),
-                    Err(message) => IpcResponse::Error { message },
-                }
-            }
+            IpcRequest::HookEvent {
+                agent,
+                raw_payload,
+                occurred_at_ms,
+            } => match self.parse_raw_hook(agent, &raw_payload, occurred_at_ms) {
+                Ok(event) => self.apply_event(event),
+                Err(message) => IpcResponse::Error { message },
+            },
             IpcRequest::NormalizedEvent(event) => self.apply_event(event),
         }
     }
 
-    fn parse_raw_hook(&self, agent: AgentKind, raw_payload: &str) -> Result<AgentEvent, String> {
+    fn parse_raw_hook(
+        &self,
+        agent: AgentKind,
+        raw_payload: &str,
+        occurred_at_ms: Option<u64>,
+    ) -> Result<AgentEvent, String> {
         let adapter = self
             .adapters
             .get(agent)
             .ok_or_else(|| format!("no adapter registered for `{agent}`"))?;
         adapter
-            .parse_hook(raw_payload, now_unix_ms())
+            .parse_hook(raw_payload, occurred_at_ms.unwrap_or_else(now_unix_ms))
             .map_err(|err| err.to_string())
     }
 
@@ -202,6 +217,7 @@ impl DaemonCore {
             self.store.as_ref(),
             &self.config.machine_id,
             event.clone(),
+            self.notifier.is_some(),
         ) {
             Ok(transition) => transition,
             Err(err) => {
@@ -239,8 +255,14 @@ impl DaemonCore {
         let store = Arc::clone(&self.store);
         let machine_id = self.config.machine_id.clone();
         let event_for_store = event.clone();
+        let enqueue_alerts = self.notifier.is_some();
         let transition = tokio::task::spawn_blocking(move || {
-            record_agent_event_in_store(store.as_ref(), &machine_id, event_for_store)
+            record_agent_event_in_store(
+                store.as_ref(),
+                &machine_id,
+                event_for_store,
+                enqueue_alerts,
+            )
         })
         .await
         .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
@@ -255,7 +277,12 @@ impl DaemonCore {
 
     /// Registers or updates a tracked session record atomically from an [`AgentEvent`].
     pub fn record_agent_event(&self, event: AgentEvent) -> Result<(), StoreError> {
-        record_agent_event_in_store(self.store.as_ref(), &self.config.machine_id, event)?;
+        record_agent_event_in_store(
+            self.store.as_ref(),
+            &self.config.machine_id,
+            event,
+            self.notifier.is_some(),
+        )?;
         Ok(())
     }
 }
@@ -264,6 +291,7 @@ fn record_agent_event_in_store(
     store: &dyn SessionStore,
     machine_id: &str,
     event: AgentEvent,
+    enqueue_terminal_alerts: bool,
 ) -> Result<RecordedEventTransition, StoreError> {
     let key = SessionKey::new(machine_id, event.agent, event.session_id.clone());
     let default = SessionRecord {
@@ -273,7 +301,10 @@ fn record_agent_event_in_store(
         space_linked: false,
         status: SessionState::Idle,
         active_turn_id: None,
+        active_turn_explicit: false,
+        active_turn_started_at_ms: 0,
         turn_generation: 0,
+        event_revision: 0,
         progress_event_id: None,
         last_completed_turn_id: None,
         last_notified_turn_id: None,
@@ -284,7 +315,8 @@ fn record_agent_event_in_store(
 
     let mut accepted = false;
     let mut observed_generation = 0u64;
-    let mut observed_turn_token = None;
+    let mut observed_revision = 0u64;
+    let mut observed_explicit_turn_id = None;
 
     store.update_session(&key, default, &mut |record| {
         let previous_updated_at = record.updated_at_ms;
@@ -297,15 +329,18 @@ fn record_agent_event_in_store(
         };
 
         if let Some(state) = terminal_state {
-            accepted = apply_terminal_transition(record, &event, is_fresh, state);
+            accepted =
+                apply_terminal_transition(record, &event, is_fresh, state, enqueue_terminal_alerts);
             if accepted {
                 if !event.cwd.trim().is_empty() && (record.cwd.trim().is_empty() || is_fresh) {
                     record.cwd = event.cwd.clone();
                 }
                 record.updated_at_ms = previous_updated_at.max(event.occurred_at_ms);
+                record.event_revision = record.event_revision.saturating_add(1);
             }
             observed_generation = record.turn_generation;
-            observed_turn_token = record.active_turn_id.clone();
+            observed_revision = record.event_revision;
+            observed_explicit_turn_id = event.turn_id.clone();
             return;
         }
 
@@ -330,6 +365,8 @@ fn record_agent_event_in_store(
                 if is_fresh {
                     record.status = SessionState::Idle;
                     record.active_turn_id = None;
+                    record.active_turn_explicit = false;
+                    record.active_turn_started_at_ms = 0;
                     record.progress_event_id = None;
                     accepted = true;
                 }
@@ -339,16 +376,23 @@ fn record_agent_event_in_store(
                     record.status = SessionState::Running;
                     match &event.turn_id {
                         Some(turn_id) => {
-                            if record.active_turn_id.as_deref() != Some(turn_id.as_str()) {
+                            let same_explicit = record.active_turn_explicit
+                                && record.active_turn_id.as_deref() == Some(turn_id.as_str());
+                            if !same_explicit {
                                 record.turn_generation = record.turn_generation.saturating_add(1);
                                 record.progress_event_id = None;
                                 record.active_turn_id = Some(turn_id.clone());
+                                record.active_turn_explicit = true;
+                                record.active_turn_started_at_ms = event.occurred_at_ms;
                             }
                         }
                         None => {
                             record.turn_generation = record.turn_generation.saturating_add(1);
                             record.progress_event_id = None;
-                            record.active_turn_id = Some(format!("gen:{}", record.turn_generation));
+                            record.active_turn_id =
+                                Some(format!("generated:{}", record.turn_generation));
+                            record.active_turn_explicit = false;
+                            record.active_turn_started_at_ms = event.occurred_at_ms;
                         }
                     }
                     accepted = true;
@@ -357,14 +401,14 @@ fn record_agent_event_in_store(
             AgentEventKind::ToolStarted | AgentEventKind::ToolFinished => {
                 if is_fresh {
                     record.status = SessionState::Running;
-                    bind_active_turn(record, event.turn_id.as_deref());
+                    bind_active_turn(record, event.turn_id.as_deref(), event.occurred_at_ms);
                     accepted = true;
                 }
             }
             AgentEventKind::ApprovalRequested => {
                 if is_fresh {
                     record.status = SessionState::WaitingApproval;
-                    bind_active_turn(record, event.turn_id.as_deref());
+                    bind_active_turn(record, event.turn_id.as_deref(), event.occurred_at_ms);
                     accepted = true;
                 }
             }
@@ -373,40 +417,54 @@ fn record_agent_event_in_store(
             | AgentEventKind::TurnInterrupted => unreachable!(),
         }
 
+        if accepted {
+            record.event_revision = record.event_revision.saturating_add(1);
+        }
         observed_generation = record.turn_generation;
-        observed_turn_token = record.active_turn_id.clone();
+        observed_revision = record.event_revision;
+        observed_explicit_turn_id = if record.active_turn_explicit {
+            record.active_turn_id.clone()
+        } else {
+            None
+        };
     })?;
 
     Ok(RecordedEventTransition {
         accepted,
         turn_generation: observed_generation,
-        active_turn_token: observed_turn_token,
+        event_revision: observed_revision,
+        explicit_turn_id: observed_explicit_turn_id,
     })
 }
 
-fn bind_active_turn(record: &mut SessionRecord, incoming_turn_id: Option<&str>) {
+fn bind_active_turn(
+    record: &mut SessionRecord,
+    incoming_turn_id: Option<&str>,
+    occurred_at_ms: u64,
+) {
     match incoming_turn_id {
         Some(turn_id) => {
-            if record.active_turn_id.as_deref() == Some(turn_id) {
+            if record.active_turn_explicit && record.active_turn_id.as_deref() == Some(turn_id) {
                 return;
             }
-            if record
-                .active_turn_id
-                .as_deref()
-                .is_some_and(|active| active.starts_with("gen:"))
-            {
+            if record.active_turn_id.is_some() && !record.active_turn_explicit {
                 record.active_turn_id = Some(turn_id.to_owned());
+                record.active_turn_explicit = true;
                 return;
             }
             record.turn_generation = record.turn_generation.saturating_add(1);
             record.progress_event_id = None;
             record.active_turn_id = Some(turn_id.to_owned());
+            record.active_turn_explicit = true;
+            record.active_turn_started_at_ms = occurred_at_ms;
         }
         None => {
             if record.active_turn_id.is_none() {
                 record.turn_generation = record.turn_generation.saturating_add(1);
                 record.progress_event_id = None;
-                record.active_turn_id = Some(format!("gen:{}", record.turn_generation));
+                record.active_turn_id = Some(format!("generated:{}", record.turn_generation));
+                record.active_turn_explicit = false;
+                record.active_turn_started_at_ms = occurred_at_ms;
             }
         }
     }
@@ -438,7 +496,8 @@ pub async fn run_daemon(
         }
     }
 
-    if let Some(notifier) = core.notifier() {
+    let retry_task = core.notifier().map(|notifier| {
+        let mut retry_shutdown = shutdown.clone();
         tokio::spawn(async move {
             match notifier.sync_reconnected_sessions(now_unix_ms()).await {
                 Ok(count) if count > 0 => {
@@ -452,8 +511,32 @@ pub async fn run_daemon(
                     warn!(error = %err, "startup Matrix session sync failed");
                 }
             }
-        });
-    }
+
+            let mut ticker = interval(PENDING_ALERT_RETRY_INTERVAL);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    changed = retry_shutdown.changed() => {
+                        if changed.is_err() || *retry_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        match notifier.retry_pending_terminal_alerts(now_unix_ms()).await {
+                            Ok(count) if count > 0 => {
+                                info!(drained = count, "delivered queued Matrix terminal alerts on retry");
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!(error = %err, "scheduled retry of queued Matrix terminal alerts failed");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
 
     info!(
         machine_id = %core.config().machine_id,
@@ -485,6 +568,10 @@ pub async fn run_daemon(
                 }
             }
         }
+    }
+
+    if let Some(task) = retry_task {
+        task.abort();
     }
 
     Ok(())
@@ -584,14 +671,24 @@ fn apply_terminal_transition(
     event: &AgentEvent,
     is_fresh: bool,
     terminal_state: SessionState,
+    enqueue_terminal_alerts: bool,
 ) -> bool {
-    match (event.turn_id.as_deref(), record.active_turn_id.as_deref()) {
-        (Some(incoming), Some(active)) if !active.starts_with("gen:") && incoming != active => {
+    match (
+        event.turn_id.as_deref(),
+        record.active_turn_id.as_deref(),
+        record.active_turn_explicit,
+    ) {
+        (Some(incoming), Some(active), true) if incoming != active => return false,
+        (Some(incoming), Some(active), true) if incoming == active => {}
+        (None, Some(_), true) => return false,
+        (None, Some(_), false)
+            if !is_fresh || event.occurred_at_ms < record.active_turn_started_at_ms =>
+        {
             return false;
         }
-        (Some(incoming), Some(active)) if !active.starts_with("gen:") && incoming == active => {}
+        (None, Some(_), false) => {}
         _ if !is_fresh => return false,
-        (None, None)
+        (None, None, _)
             if matches!(
                 record.status,
                 SessionState::Completed | SessionState::Failed | SessionState::Interrupted
@@ -602,14 +699,31 @@ fn apply_terminal_transition(
         _ => {}
     }
 
-    let turn_token = match (&event.turn_id, &record.active_turn_id) {
-        (Some(tid), _) => tid.clone(),
-        (None, Some(active)) => active.clone(),
-        (None, None) => {
+    let (turn_token, explicit_turn_id, completed_label) = match (
+        &event.turn_id,
+        &record.active_turn_id,
+        record.active_turn_explicit,
+    ) {
+        (Some(tid), _, _) => (format!("explicit:{tid}"), Some(tid.clone()), tid.clone()),
+        (None, Some(active), true) => (
+            format!("explicit:{active}"),
+            Some(active.clone()),
+            active.clone(),
+        ),
+        (None, Some(_), false) => {
+            let token = format!("generated:{}", record.turn_generation);
+            (token.clone(), None, token)
+        }
+        (None, None, _) => {
             record.turn_generation = record.turn_generation.saturating_add(1);
-            format!("gen:{}", record.turn_generation)
+            let token = format!("generated:{}", record.turn_generation);
+            (token.clone(), None, token)
         }
     };
+
+    let matches_active_explicit = explicit_turn_id.is_some()
+        && record.active_turn_explicit
+        && record.active_turn_id == explicit_turn_id;
 
     let already_known = record.notified_turn_tokens.iter().any(|t| t == &turn_token)
         || record
@@ -618,7 +732,7 @@ fn apply_terminal_transition(
             .any(|a| a.turn_token == turn_token)
         || record.last_notified_turn_id.as_deref() == Some(turn_token.as_str());
 
-    if already_known && record.active_turn_id.as_deref() != Some(turn_token.as_str()) {
+    if already_known && !matches_active_explicit {
         return false;
     }
 
@@ -631,10 +745,12 @@ fn apply_terminal_transition(
         };
 
     record.status = terminal_state;
-    record.last_completed_turn_id = Some(turn_token.clone());
+    record.last_completed_turn_id = Some(completed_label);
     record.active_turn_id = None;
+    record.active_turn_explicit = false;
+    record.active_turn_started_at_ms = 0;
 
-    if !already_known {
+    if enqueue_terminal_alerts && !already_known {
         let txn_id = terminal_txn_id(
             &record.key.storage_key(),
             record.turn_generation,
@@ -642,17 +758,16 @@ fn apply_terminal_transition(
         );
         record.pending_terminal_alerts.push(PendingTerminalAlert {
             turn_token,
+            explicit_turn_id,
+            turn_generation: record.turn_generation,
             txn_id,
             state: terminal_state,
             cwd: effective_cwd,
-            summary: event.summary.clone(),
+            summary: truncate_terminal_summary(event.summary.as_deref()),
             progress_event_id: captured_progress,
             tool_name: event.tool_name.clone(),
+            permanent_failures: 0,
         });
-        if record.pending_terminal_alerts.len() > MAX_PENDING_TERMINAL_ALERTS {
-            let overflow = record.pending_terminal_alerts.len() - MAX_PENDING_TERMINAL_ALERTS;
-            record.pending_terminal_alerts.drain(0..overflow);
-        }
     }
 
     true
@@ -680,7 +795,7 @@ fn fit_status_response(
     version: String,
     machine_id: String,
     session_count: usize,
-    mut sessions: Vec<SessionRecord>,
+    mut sessions: Vec<SessionStatusSummary>,
 ) -> IpcResponse {
     loop {
         let candidate = IpcResponse::Status {

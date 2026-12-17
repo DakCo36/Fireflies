@@ -471,6 +471,7 @@ fn evict_one_inactive_session(
         .filter(|(k, record)| {
             k.as_str() != protected_key
                 && record.room_id.is_none()
+                && record.pending_terminal_alerts.is_empty()
                 && !matches!(
                     record.status,
                     SessionState::Running | SessionState::WaitingApproval
@@ -502,7 +503,10 @@ mod tests {
             space_linked: room.is_some(),
             status: SessionState::Running,
             active_turn_id: Some("turn-1".to_owned()),
+            active_turn_explicit: true,
+            active_turn_started_at_ms: 1_700_000_000_000,
             turn_generation: 1,
+            event_revision: 1,
             progress_event_id: None,
             last_completed_turn_id: None,
             last_notified_turn_id: None,
@@ -686,6 +690,27 @@ mod tests {
             .upsert_session(room_bound_idle)
             .expect("update room-bound idle session at capacity");
 
+        let mut pending_alert_idle = sample_record("laptop", "active-2", None);
+        pending_alert_idle.status = SessionState::Completed;
+        pending_alert_idle.updated_at_ms = 2;
+        pending_alert_idle.pending_terminal_alerts.push(
+            dalkie_core::domain::PendingTerminalAlert {
+                turn_token: "explicit:turn-1".to_owned(),
+                explicit_turn_id: Some("turn-1".to_owned()),
+                turn_generation: 1,
+                txn_id: "txn-keep-me".to_owned(),
+                state: SessionState::Completed,
+                cwd: "/tmp/app".to_owned(),
+                summary: Some("done".to_owned()),
+                progress_event_id: None,
+                tool_name: None,
+                permanent_failures: 0,
+            },
+        );
+        store
+            .upsert_session(pending_alert_idle)
+            .expect("update idle session with pending alert at capacity");
+
         let mut make_idle = sample_record("laptop", "active-0", None);
         make_idle.status = SessionState::Idle;
         make_idle.updated_at_ms = 300;
@@ -696,15 +721,22 @@ mod tests {
         let mut newer_accepted = sample_record("laptop", "accepted-low-ts", None);
         newer_accepted.status = SessionState::Idle;
         newer_accepted.updated_at_ms = 10;
-        store
-            .upsert_session(newer_accepted)
-            .expect("evicts unbound inactive active-0 and preserves room-bound active-1");
+        store.upsert_session(newer_accepted).expect(
+            "evicts unbound inactive active-0 and preserves room-bound and pending-alert sessions",
+        );
         assert!(
             store
                 .get_session(&SessionKey::new("laptop", AgentKind::Codex, "active-1"))
                 .expect("lookup room-bound")
                 .is_some(),
             "room-bound idle session must never be evicted"
+        );
+        assert!(
+            store
+                .get_session(&SessionKey::new("laptop", AgentKind::Codex, "active-2"))
+                .expect("lookup pending-alert")
+                .is_some(),
+            "session with pending terminal alert must never be evicted"
         );
         assert!(
             store

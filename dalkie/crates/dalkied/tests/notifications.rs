@@ -312,6 +312,7 @@ async fn retains_pending_terminal_alert_across_disconnect_and_next_turn_and_hand
     .expect("start idless turn 2 before turn 1 alert delivered");
 
     messenger.set_disconnected(false);
+    let before_sync_typing = messenger.typing_history().len();
     let synced = core
         .notifier()
         .expect("notifier")
@@ -320,10 +321,27 @@ async fn retains_pending_terminal_alert_across_disconnect_and_next_turn_and_hand
         .expect("reconnect sync drains pending turn 1 alert");
     assert_eq!(synced, 1);
 
+    let sync_typing = &messenger.typing_history()[before_sync_typing..];
     assert_eq!(
-        messenger.typing_history().last().map(|(_, t)| *t),
+        sync_typing.last().map(|(_, t)| *t),
         Some(true),
         "delivering turn 1's pending alert must preserve turn 2's running typing state"
+    );
+
+    let after_reconnect_terminals: Vec<_> = messenger
+        .messages()
+        .into_iter()
+        .filter(|m| m.replaces_event_id.is_none() && m.body.contains("[완료]"))
+        .collect();
+    assert_eq!(
+        after_reconnect_terminals.len(),
+        1,
+        "reconnect must deliver turn 1's pending alert immediately before turn 2 finishes"
+    );
+    assert!(
+        after_reconnect_terminals[0]
+            .body
+            .contains("turn 1 finished while offline")
     );
 
     let turn2_done = core
@@ -498,4 +516,97 @@ async fn delivers_alerts_despite_typing_or_edit_errors_and_continues_reconnect_o
     assert!(!stale_terminal.sent_terminal_alert);
     assert_eq!(messenger.messages().len(), msgs_before_stale);
     assert_eq!(messenger.typing_history().len(), typing_before_stale);
+}
+
+#[tokio::test]
+async fn bounds_oversized_summaries_distinguishes_explicit_gen_id_and_retries_without_new_hooks() {
+    let dir = tempdir().expect("tempdir");
+    let store = Arc::new(JsonSessionStore::open(dir.path().join("state.json"), 64).expect("store"));
+    let messenger = Arc::new(FakeMessenger::new(vec!["@wonjae:example.com".to_owned()]));
+    let mut config = Config::default_for_host();
+    config.machine_id = "laptop".to_owned();
+
+    let core = DaemonCore::with_adapters(config, store, Arc::new(AdapterRegistry::new()))
+        .with_messenger(Arc::clone(&messenger) as _);
+
+    core.process_event_sync(event(
+        "sess-gen",
+        AgentEventKind::TurnStarted,
+        Some("gen:1"),
+        None,
+        None,
+        10,
+    ))
+    .await
+    .expect("start explicit gen:1");
+
+    let mismatched = core
+        .process_event_sync(event(
+            "sess-gen",
+            AgentEventKind::TurnCompleted,
+            Some("other-turn"),
+            None,
+            Some("wrong turn"),
+            20,
+        ))
+        .await
+        .expect("mismatched turn must be ignored")
+        .expect("outcome");
+    assert!(
+        !mismatched.sent_terminal_alert,
+        "explicit turn_id literally named `gen:1` must reject mismatched completion"
+    );
+
+    let idless_stop = core
+        .process_event_sync(event(
+            "sess-gen",
+            AgentEventKind::TurnCompleted,
+            None,
+            None,
+            Some("unmatched idless stop"),
+            25,
+        ))
+        .await
+        .expect("idless stop rejected against explicit turn")
+        .expect("outcome");
+    assert!(!idless_stop.sent_terminal_alert);
+
+    let huge_summary = "x".repeat(96 * 1024);
+    messenger.set_disconnected(true);
+    assert!(
+        core.process_event_sync(event(
+            "sess-gen",
+            AgentEventKind::TurnCompleted,
+            Some("gen:1"),
+            None,
+            Some(&huge_summary),
+            30,
+        ))
+        .await
+        .is_err()
+    );
+
+    let status = core.handle_request(dalkie_core::ipc::IpcRequest::Status);
+    let status_bytes = serde_json::to_vec(&status).expect("serialize status");
+    assert!(
+        status_bytes.len() < 4096,
+        "status projection must omit pending alert summary payloads"
+    );
+
+    messenger.set_disconnected(false);
+    let drained = core
+        .notifier()
+        .expect("notifier")
+        .retry_pending_terminal_alerts(40)
+        .await
+        .expect("scheduled retry drains alert without new hook");
+    assert_eq!(drained, 1);
+
+    let final_msg = messenger
+        .messages()
+        .into_iter()
+        .find(|m| m.replaces_event_id.is_none() && m.body.contains("[완료]"))
+        .expect("terminal alert delivered");
+    assert!(final_msg.body.len() < 20 * 1024);
+    assert!(final_msg.body.contains("(truncated)"));
 }

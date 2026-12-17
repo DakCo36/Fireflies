@@ -8,14 +8,19 @@ use std::sync::Arc;
 use dalkie_core::domain::{
     AgentEvent, AgentEventKind, PendingTerminalAlert, SessionKey, SessionRecord, SessionState,
 };
-use dalkie_core::ports::Messenger;
+use dalkie_core::ports::{Messenger, MessengerError};
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::matrix::{MatrixError, RoomProvisioner};
 use crate::store::SessionStore;
 
 const MAX_NOTIFIED_TURNS: usize = 64;
+/// Maximum summary payload retained in a terminal Matrix message (16 KiB leaves headroom
+/// under Matrix's 64 KiB event size limit after JSON framing and Megolm E2EE overhead).
+pub const MAX_TERMINAL_SUMMARY_BYTES: usize = 16 * 1024;
+const TRUNCATION_SUFFIX: &str = "\n… (truncated)";
+const MAX_PERMANENT_ALERT_FAILURES: u32 = 5;
 
 /// Transition metadata produced atomically when persisting an [`AgentEvent`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +29,10 @@ pub struct RecordedEventTransition {
     pub accepted: bool,
     /// Session turn generation observed after applying the event.
     pub turn_generation: u64,
-    /// Active turn token (explicit `turn_id` or synthetic `gen:<N>`) after applying the event.
-    pub active_turn_token: Option<String>,
+    /// Monotonically increasing per-session event revision assigned when this event was accepted.
+    pub event_revision: u64,
+    /// Explicit agent turn identifier for display, if the turn carried one.
+    pub explicit_turn_id: Option<String>,
 }
 
 /// Summary of Matrix actions emitted while processing a single [`AgentEvent`].
@@ -75,7 +82,7 @@ impl NotificationCoordinator {
 
     /// Processes a persisted [`AgentEvent`] transition, draining any pending terminal alerts
     /// idempotently via persisted transaction IDs and updating live typing/progress indicators
-    /// only for the current active turn generation.
+    /// only when the transition is still the latest revision for the active turn generation.
     pub async fn notify_transition(
         &self,
         key: &SessionKey,
@@ -119,21 +126,35 @@ impl NotificationCoordinator {
             edited_progress_message: false,
         };
 
-        let (sent_any_terminal, edited_terminal_progress) =
-            self.drain_pending_terminal_alerts(key, &room_id).await?;
-        outcome.sent_terminal_alert = sent_any_terminal;
-        outcome.edited_progress_message = edited_terminal_progress;
+        let drain_error = match self.drain_pending_terminal_alerts(key, &room_id).await {
+            Ok((sent_any_terminal, edited_terminal_progress)) => {
+                outcome.sent_terminal_alert = sent_any_terminal;
+                outcome.edited_progress_message = edited_terminal_progress;
+                None
+            }
+            Err((sent_any_terminal, edited_terminal_progress, err)) => {
+                outcome.sent_terminal_alert = sent_any_terminal;
+                outcome.edited_progress_message = edited_terminal_progress;
+                Some(err)
+            }
+        };
 
         let Some(live_record) = self.load_session(key).await? else {
-            return Ok(outcome);
+            return match drain_error {
+                Some(err) => Err(err),
+                None => Ok(outcome),
+            };
         };
 
         if !transition.accepted {
-            return Ok(outcome);
+            return match drain_error {
+                Some(err) => Err(err),
+                None => Ok(outcome),
+            };
         }
 
-        match event.kind {
-            AgentEventKind::SessionStart => {}
+        let live_result: Result<(), MatrixError> = match event.kind {
+            AgentEventKind::SessionStart => Ok(()),
             AgentEventKind::SessionEnd => {
                 if live_record.status == SessionState::Idle
                     && live_record.active_turn_id.is_none()
@@ -141,94 +162,107 @@ impl NotificationCoordinator {
                 {
                     warn!(room_id, error = %err, "failed to clear typing indicator on SessionEnd");
                 }
+                Ok(())
             }
             AgentEventKind::TurnStarted
             | AgentEventKind::ToolStarted
             | AgentEventKind::ToolFinished => {
                 if live_record.status != SessionState::Running
                     || live_record.turn_generation != transition.turn_generation
+                    || transition.event_revision < live_record.event_revision
                 {
-                    return Ok(outcome);
-                }
+                    Ok(())
+                } else {
+                    if let Err(err) = self.messenger.set_typing(&room_id, true).await {
+                        warn!(room_id, error = %err, "failed to set typing indicator on progress update");
+                    }
 
-                if let Err(err) = self.messenger.set_typing(&room_id, true).await {
-                    warn!(room_id, error = %err, "failed to set typing indicator on progress update");
-                }
-
-                let body = format_progress_message(
-                    &live_record.cwd,
-                    event.kind,
-                    event.tool_name.as_deref(),
-                    display_turn_id(
+                    let body = format_progress_message(
+                        &live_record.cwd,
+                        event.kind,
+                        event.tool_name.as_deref(),
                         event
                             .turn_id
                             .as_deref()
-                            .or(transition.active_turn_token.as_deref()),
-                    ),
-                );
+                            .or(transition.explicit_turn_id.as_deref()),
+                    );
 
-                if let Some(progress_id) = live_record.progress_event_id.as_deref() {
-                    self.messenger
-                        .edit_message(&room_id, progress_id, &body)
+                    if let Some(progress_id) = live_record.progress_event_id.as_deref() {
+                        self.messenger
+                            .edit_message(&room_id, progress_id, &body)
+                            .await?;
+                        outcome.edited_progress_message = true;
+                        Ok(())
+                    } else {
+                        let captured_gen = live_record.turn_generation;
+                        let event_id = self.messenger.send_message(&room_id, &body).await?;
+                        self.mutate_session(key, &live_record, move |rec| {
+                            if rec.turn_generation == captured_gen {
+                                if matches!(
+                                    rec.status,
+                                    SessionState::Running | SessionState::WaitingApproval
+                                ) && rec.progress_event_id.is_none()
+                                {
+                                    rec.progress_event_id = Some(event_id.clone());
+                                } else if let Some(pending) =
+                                    rec.pending_terminal_alerts.iter_mut().find(|a| {
+                                        a.turn_generation == captured_gen
+                                            && a.progress_event_id.is_none()
+                                    })
+                                {
+                                    pending.progress_event_id = Some(event_id.clone());
+                                }
+                            }
+                        })
                         .await?;
-                    outcome.edited_progress_message = true;
-                } else {
-                    let captured_gen = live_record.turn_generation;
-                    let event_id = self.messenger.send_message(&room_id, &body).await?;
-                    self.mutate_session(key, &live_record, move |rec| {
-                        if rec.turn_generation == captured_gen
-                            && rec.status == SessionState::Running
-                            && rec.progress_event_id.is_none()
-                        {
-                            rec.progress_event_id = Some(event_id.clone());
-                        }
-                    })
-                    .await?;
+                        Ok(())
+                    }
                 }
             }
             AgentEventKind::ApprovalRequested => {
                 if live_record.status != SessionState::WaitingApproval
                     || live_record.turn_generation != transition.turn_generation
+                    || transition.event_revision < live_record.event_revision
                 {
-                    return Ok(outcome);
-                }
+                    Ok(())
+                } else {
+                    if let Err(err) = self.messenger.set_typing(&room_id, false).await {
+                        warn!(room_id, error = %err, "failed to clear typing before approval alert");
+                    }
 
-                if let Err(err) = self.messenger.set_typing(&room_id, false).await {
-                    warn!(room_id, error = %err, "failed to clear typing before approval alert");
-                }
-
-                let progress_body = format_progress_message(
-                    &live_record.cwd,
-                    event.kind,
-                    event.tool_name.as_deref(),
-                    display_turn_id(
+                    let progress_body = format_progress_message(
+                        &live_record.cwd,
+                        event.kind,
+                        event.tool_name.as_deref(),
                         event
                             .turn_id
                             .as_deref()
-                            .or(transition.active_turn_token.as_deref()),
-                    ),
-                );
-                if let Some(progress_id) = live_record.progress_event_id.as_deref() {
-                    match self
-                        .messenger
-                        .edit_message(&room_id, progress_id, &progress_body)
-                        .await
-                    {
-                        Ok(()) => outcome.edited_progress_message = true,
-                        Err(err) => {
-                            warn!(
-                                room_id,
-                                progress_id,
-                                error = %err,
-                                "failed to edit progress message before approval alert"
-                            );
+                            .or(transition.explicit_turn_id.as_deref()),
+                    );
+                    if let Some(progress_id) = live_record.progress_event_id.as_deref() {
+                        match self
+                            .messenger
+                            .edit_message(&room_id, progress_id, &progress_body)
+                            .await
+                        {
+                            Ok(()) => outcome.edited_progress_message = true,
+                            Err(err) => {
+                                warn!(
+                                    room_id,
+                                    progress_id,
+                                    error = %err,
+                                    "failed to edit progress message before approval alert"
+                                );
+                            }
                         }
                     }
-                }
 
-                let alert = format_approval_message(&live_record.cwd, event.tool_name.as_deref());
-                self.messenger.send_message(&room_id, &alert).await?;
-                outcome.sent_approval_alert = true;
+                    let alert =
+                        format_approval_message(&live_record.cwd, event.tool_name.as_deref());
+                    self.messenger.send_message(&room_id, &alert).await?;
+                    outcome.sent_approval_alert = true;
+                    Ok(())
+                }
             }
             AgentEventKind::TurnCompleted
             | AgentEventKind::TurnFailed
@@ -238,10 +272,78 @@ impl NotificationCoordinator {
                 {
                     warn!(room_id, error = %err, "failed to clear typing after terminal alert");
                 }
+                Ok(())
+            }
+        };
+
+        live_result?;
+        if let Some(err) = drain_error {
+            return Err(err);
+        }
+        Ok(outcome)
+    }
+
+    /// Retries queued terminal alerts across all sessions that still have pending alerts,
+    /// without requiring a new hook event from those sessions.
+    pub async fn retry_pending_terminal_alerts(&self, now_ms: u64) -> Result<usize, MatrixError> {
+        let store = Arc::clone(&self.store);
+        let sessions = tokio::task::spawn_blocking(move || store.list_sessions())
+            .await
+            .map_err(|err| MatrixError::Sdk(format!("store task join failed: {err}")))??;
+
+        let mut drained_sessions = 0usize;
+        let mut errors = Vec::new();
+
+        for session in sessions
+            .into_iter()
+            .filter(|rec| !rec.pending_terminal_alerts.is_empty())
+        {
+            let key = session.key;
+            let session_mutex = self.acquire_session_lock(&key.storage_key()).await;
+            let _guard = session_mutex.lock().await;
+
+            let current = match self.load_session(&key).await {
+                Ok(Some(rec)) if !rec.pending_terminal_alerts.is_empty() => rec,
+                Ok(_) => continue,
+                Err(err) => {
+                    errors.push(format!("{}: {err}", key.storage_key()));
+                    continue;
+                }
+            };
+
+            let room_id = match self
+                .provisioner
+                .ensure_room_for_session(&current.key, &current.cwd, now_ms)
+                .await
+            {
+                Ok(room_id) => room_id,
+                Err(err) => {
+                    errors.push(format!("{}: {err}", key.storage_key()));
+                    continue;
+                }
+            };
+
+            match self.drain_pending_terminal_alerts(&key, &room_id).await {
+                Ok((sent, _)) => {
+                    if sent {
+                        drained_sessions += 1;
+                    }
+                }
+                Err((_, _, err)) => {
+                    errors.push(format!("{}: {err}", key.storage_key()));
+                }
             }
         }
 
-        Ok(outcome)
+        if errors.is_empty() {
+            Ok(drained_sessions)
+        } else {
+            Err(MatrixError::Sdk(format!(
+                "retried pending alerts for {drained_sessions} session(s), {} failed: {}",
+                errors.len(),
+                errors.join("; ")
+            )))
+        }
     }
 
     /// Reconciles locally stored sessions on daemon startup or reconnect by ensuring their Rooms
@@ -301,12 +403,18 @@ impl NotificationCoordinator {
             .ensure_room_for_session(&current.key, &current.cwd, now_ms)
             .await?;
 
-        let drain_result = self.drain_pending_terminal_alerts(key, &room_id).await;
+        let drain_err = self
+            .drain_pending_terminal_alerts(key, &room_id)
+            .await
+            .err()
+            .map(|(_, _, err)| err);
         let latest = self.load_session(key).await?.unwrap_or(current);
         let typing = latest.status == SessionState::Running;
         let typing_result = self.messenger.set_typing(&room_id, typing).await;
 
-        drain_result?;
+        if let Some(err) = drain_err {
+            return Err(err);
+        }
         typing_result?;
         Ok(true)
     }
@@ -315,9 +423,11 @@ impl NotificationCoordinator {
         &self,
         key: &SessionKey,
         room_id: &str,
-    ) -> Result<(bool, bool), MatrixError> {
-        let Some(record) = self.load_session(key).await? else {
-            return Ok((false, false));
+    ) -> Result<(bool, bool), (bool, bool, MatrixError)> {
+        let record = match self.load_session(key).await {
+            Ok(Some(rec)) => rec,
+            Ok(None) => return Ok((false, false)),
+            Err(err) => return Err((false, false, err)),
         };
         if record.pending_terminal_alerts.is_empty() {
             return Ok((false, false));
@@ -325,6 +435,7 @@ impl NotificationCoordinator {
 
         let mut sent_any = false;
         let mut edited_any = false;
+        let mut first_error: Option<MatrixError> = None;
 
         for alert in record.pending_terminal_alerts.clone() {
             if let Some(progress_id) = alert.progress_event_id.as_deref() {
@@ -333,7 +444,7 @@ impl NotificationCoordinator {
                     &alert.cwd,
                     final_kind,
                     alert.tool_name.as_deref(),
-                    display_turn_id(Some(alert.turn_token.as_str())),
+                    alert.explicit_turn_id.as_deref(),
                 );
                 match self
                     .messenger
@@ -354,16 +465,85 @@ impl NotificationCoordinator {
 
             let final_body =
                 format_terminal_message(alert.state, &alert.cwd, alert.summary.as_deref());
-            self.messenger
+            match self
+                .messenger
                 .send_message_with_txn_id(room_id, &final_body, &alert.txn_id)
-                .await?;
-
-            self.mark_terminal_alert_delivered(key, &record, &alert)
-                .await?;
-            sent_any = true;
+                .await
+            {
+                Ok(_) => {
+                    if let Err(err) = self
+                        .mark_terminal_alert_delivered(key, &record, &alert)
+                        .await
+                    {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                    } else {
+                        sent_any = true;
+                    }
+                }
+                Err(MessengerError::Disconnected(msg)) => {
+                    let err = MatrixError::Messenger(MessengerError::Disconnected(msg));
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+                Err(MessengerError::OperationFailed(msg)) => {
+                    let next_failures = alert.permanent_failures.saturating_add(1);
+                    if next_failures >= MAX_PERMANENT_ALERT_FAILURES {
+                        error!(
+                            session = %key.storage_key(),
+                            txn_id = %alert.txn_id,
+                            failures = next_failures,
+                            error = %msg,
+                            "dropping permanently unsendable terminal alert after repeated failures"
+                        );
+                        if let Err(store_err) = self
+                            .mark_terminal_alert_delivered(key, &record, &alert)
+                            .await
+                            && first_error.is_none()
+                        {
+                            first_error = Some(store_err);
+                        }
+                    } else if let Err(store_err) = self
+                        .record_permanent_alert_failure(key, &record, &alert.txn_id, next_failures)
+                        .await
+                        && first_error.is_none()
+                    {
+                        first_error = Some(store_err);
+                    }
+                    let err = MatrixError::Messenger(MessengerError::OperationFailed(msg));
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
         }
 
-        Ok((sent_any, edited_any))
+        match first_error {
+            Some(err) => Err((sent_any, edited_any, err)),
+            None => Ok((sent_any, edited_any)),
+        }
+    }
+
+    async fn record_permanent_alert_failure(
+        &self,
+        key: &SessionKey,
+        fallback: &SessionRecord,
+        txn_id: &str,
+        failures: u32,
+    ) -> Result<(), MatrixError> {
+        let txn_id = txn_id.to_owned();
+        self.mutate_session(key, fallback, move |rec| {
+            if let Some(item) = rec
+                .pending_terminal_alerts
+                .iter_mut()
+                .find(|a| a.txn_id == txn_id)
+            {
+                item.permanent_failures = failures;
+            }
+        })
+        .await
     }
 
     async fn mark_terminal_alert_delivered(
@@ -417,6 +597,21 @@ impl NotificationCoordinator {
     }
 }
 
+/// Truncates a terminal summary to [`MAX_TERMINAL_SUMMARY_BYTES`] on a valid UTF-8 boundary so
+/// formatted messages stay safely below Matrix's 64 KiB event size limit including E2EE overhead.
+pub fn truncate_terminal_summary(summary: Option<&str>) -> Option<String> {
+    let trimmed = summary.map(str::trim).filter(|s| !s.is_empty())?;
+    if trimmed.len() <= MAX_TERMINAL_SUMMARY_BYTES {
+        return Some(trimmed.to_owned());
+    }
+    let max_prefix = MAX_TERMINAL_SUMMARY_BYTES.saturating_sub(TRUNCATION_SUFFIX.len());
+    let mut end = max_prefix.min(trimmed.len());
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}{}", &trimmed[..end], TRUNCATION_SUFFIX))
+}
+
 /// Formats the single editable progress message shown during an active turn.
 pub fn format_progress_message(
     cwd: &str,
@@ -460,7 +655,8 @@ pub fn format_approval_message(cwd: &str, tool_name: Option<&str>) -> String {
     }
 }
 
-/// Formats a distinct final notification for completed, failed, or interrupted turns.
+/// Formats a distinct final notification for completed, failed, or interrupted turns, bounding
+/// summary length safely below Matrix's event size limit.
 pub fn format_terminal_message(state: SessionState, cwd: &str, summary: Option<&str>) -> String {
     let project = project_label(cwd);
     let badge = match state {
@@ -469,14 +665,10 @@ pub fn format_terminal_message(state: SessionState, cwd: &str, summary: Option<&
         SessionState::Interrupted => "[중단]",
         _ => "[상태]",
     };
-    match summary.map(str::trim).filter(|s| !s.is_empty()) {
+    match truncate_terminal_summary(summary) {
         Some(detail) => format!("{badge} {project}\n{detail}"),
         None => format!("{badge} {project}"),
     }
-}
-
-fn display_turn_id(token: Option<&str>) -> Option<&str> {
-    token.filter(|t| !t.trim().is_empty() && !t.starts_with("gen:"))
 }
 
 fn terminal_event_kind(state: SessionState) -> AgentEventKind {
