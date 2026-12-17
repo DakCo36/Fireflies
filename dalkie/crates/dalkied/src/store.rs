@@ -504,6 +504,7 @@ mod tests {
             active_turn_id: Some("turn-1".to_owned()),
             progress_event_id: None,
             last_completed_turn_id: None,
+            last_notified_turn_id: None,
             updated_at_ms: 1_700_000_000_000,
         }
     }

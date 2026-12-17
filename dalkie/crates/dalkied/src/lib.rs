@@ -4,4 +4,5 @@
 pub mod adapters;
 pub mod daemon;
 pub mod matrix;
+pub mod notifications;
 pub mod store;

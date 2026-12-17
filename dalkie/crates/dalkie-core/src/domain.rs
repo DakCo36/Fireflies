@@ -124,9 +124,12 @@ pub struct SessionRecord {
     /// Matrix event ID of the single progress message updated during a long turn.
     #[serde(default)]
     pub progress_event_id: Option<String>,
-    /// Most recently finalized turn identifier (prevents duplicate terminal alerts).
+    /// Most recently finalized turn identifier (prevents duplicate terminal state updates).
     #[serde(default)]
     pub last_completed_turn_id: Option<String>,
+    /// Most recent turn identifier whose terminal Matrix notification was successfully sent.
+    #[serde(default)]
+    pub last_notified_turn_id: Option<String>,
     /// Last update timestamp in Unix epoch milliseconds.
     pub updated_at_ms: u64,
 }

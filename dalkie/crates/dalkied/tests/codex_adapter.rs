@@ -70,6 +70,7 @@ fn discovers_offline_codex_sessions_and_reconciles_without_clobbering_room_id() 
             active_turn_id: Some("turn-7".to_owned()),
             progress_event_id: None,
             last_completed_turn_id: None,
+            last_notified_turn_id: None,
             updated_at_ms: 1,
         })
         .expect("seed existing session");

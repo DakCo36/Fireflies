@@ -369,6 +369,7 @@ impl RoomProvisioner {
                 active_turn_id: None,
                 progress_event_id: None,
                 last_completed_turn_id: None,
+                last_notified_turn_id: None,
                 updated_at_ms: now_ms,
             };
             store.update_session(&key_clone, default, &mut |record| {
