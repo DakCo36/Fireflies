@@ -5,3 +5,4 @@
 ## Applications
 
 - [Agency](./agency/README.md): Agent instruction과 skill runtime 동기화 CLI
+- [Dalkie](./dalkie/README.md): 터미널 Coding Agent 세션과 Matrix 대화방을 연결하는 로컬 데몬 CLI
