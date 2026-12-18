@@ -311,6 +311,9 @@ pub struct InboundPrompt {
     pub origin_server_ts_ms: u64,
     /// Whether the event was decrypted from an E2EE room.
     pub encrypted: bool,
+    /// Whether cryptographic decryption confirmed the sender device identity (`VerificationState::Verified`).
+    #[serde(default)]
+    pub sender_verified: bool,
 }
 
 #[cfg(test)]

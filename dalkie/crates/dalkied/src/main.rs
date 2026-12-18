@@ -4,13 +4,17 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use dalkie_core::config::Config;
-use dalkied::daemon::{DaemonCore, run_daemon};
+use dalkied::adapters::AdapterRegistry;
+use dalkied::daemon::{DaemonCore, now_unix_ms, run_daemon};
+use dalkied::inbound::InboundDispatcher;
 use dalkied::matrix::MatrixMessenger;
 use dalkied::store::JsonSessionStore;
 use tokio::sync::watch;
+use tracing::warn;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -51,19 +55,61 @@ async fn run(cli: DaemonCli) -> Result<(), Box<dyn std::error::Error>> {
         &config.store_path,
         config.max_processed_events,
     )?);
-    let mut core = DaemonCore::new(config.clone(), store);
-    if config.matrix.homeserver_url.is_some() {
+    let adapters = Arc::new(AdapterRegistry::with_defaults());
+    let mut core = DaemonCore::with_adapters(
+        config.clone(),
+        Arc::clone(&store) as _,
+        Arc::clone(&adapters),
+    );
+    let matrix_messenger = if config.matrix.homeserver_url.is_some() {
         let messenger = Arc::new(MatrixMessenger::connect(&config).await?);
-        core = core.with_messenger(messenger);
-    }
+        core = core.with_messenger(Arc::clone(&messenger) as _);
+        Some(messenger)
+    } else {
+        None
+    };
     let core = Arc::new(core);
     let (tx, rx) = watch::channel(false);
+    let tx = Arc::new(tx);
+    let signal_tx = Arc::clone(&tx);
     let shutdown_task = tokio::spawn(async move {
         wait_for_shutdown_signal().await;
-        let _ = tx.send(true);
+        let _ = signal_tx.send(true);
+    });
+    let sync_task = matrix_messenger.map(|messenger| {
+        let dispatcher = Arc::new(
+            InboundDispatcher::new(
+                &config,
+                now_unix_ms(),
+                Arc::clone(&store) as _,
+                Arc::clone(&messenger) as _,
+                Arc::clone(&adapters),
+            )
+            .with_own_user_id(messenger.own_user_id()),
+        );
+        let notifier = core.notifier();
+        let sync_rx = rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = messenger
+                .run_inbound_sync(dispatcher, notifier, sync_rx)
+                .await
+            {
+                warn!(error = %err, "Matrix inbound sync stopped");
+            }
+        })
     });
     let result = run_daemon(core, rx).await;
+    let _ = tx.send(true);
     shutdown_task.abort();
+    if let Some(mut task) = sync_task
+        && tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .is_err()
+    {
+        warn!("timed out waiting for Matrix inbound sync task to exit; aborting");
+        task.abort();
+        let _ = task.await;
+    }
     result?;
     Ok(())
 }

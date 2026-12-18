@@ -15,6 +15,7 @@ Bridge local coding agent sessions (starting with Codex CLI) to per-machine Matr
 - `DAK-271`: 3-crate `dalkie` / `dalkied` workspace split, `AdapterRegistry`, `CodexAdapter` (hook parsing, `codex queue --resume` delivery, startup offline-session reconciliation), and `dalkie codex install-hooks`.
 - `DAK-272`: `MatrixMessenger` (`matrix-sdk 0.20` E2EE + persistent SQLite crypto store, `0600` session restoration, per-machine Space, per-session E2EE Room — linked only into `dalkied`), `RoomProvisioner`, and `FakeMessenger`.
 - `DAK-273`: `NotificationCoordinator` in `dalkied` (typing indicator lifecycle, single-message progress edits, approval-required notices, exactly-once terminal alerts, and reconnect sync).
+- `DAK-274`: `InboundDispatcher` and `MatrixMessenger::run_inbound_sync` in `dalkied` (E2EE decryption, verified crypto/device trust, allowlist, TTL/clock-skew, `machine_id`, and `event_id` deduplication gates with exact session delivery and failure notices).
 
 ## Configuration (`~/.config/dalkie/config.toml`)
 
